@@ -65,7 +65,7 @@ const CONFIG = {
   },
 };
 
-const PET_DEFAULT_SIZE = 64;
+const PET_DEFAULT_SIZE = 76;
 
 const PALETTE = {
   outline: '#0f172a',
@@ -99,7 +99,7 @@ function createRuntimePet(saved = {}, index = 0) {
 
   return {
     id: typeof saved.id === 'string' && saved.id ? saved.id : `pet-${index + 1}`,
-    name: typeof saved.name === 'string' && saved.name ? saved.name : 'Bolt',
+    name: typeof saved.name === 'string' && saved.name ? saved.name : 'Cybercat',
     width: PET_DEFAULT_SIZE,
     height: PET_DEFAULT_SIZE,
     x: hasPos ? pos.x : 0,
@@ -139,6 +139,12 @@ function createRuntimePet(saved = {}, index = 0) {
     hungerThoughtVisible: false,
     currentBobOffset: 0,
     bobPhaseMs: Math.random() * Math.PI * 2,
+    tailPhase: Math.random() * Math.PI * 2,
+    footPhase: 0,
+    blinkTimerMs: 2500 + Math.random() * 2500,
+    blinkProgressMs: 0,
+    isBlinking: false,
+    model: window.CyberCatModel?.createCyberCatModel?.() || null,
     stats: {
       energy: 80,
       hunger: 30,
@@ -175,7 +181,7 @@ function createRuntimePet(saved = {}, index = 0) {
   };
 }
 
-const runtimePets = [createRuntimePet({ id: 'pet-default', name: 'Bolt' }, 0)];
+const runtimePets = [createRuntimePet({ id: 'pet-default', name: 'Cybercat' }, 0)];
 let activeChatPetId = runtimePets[0].id;
 let chatOpen = false;
 let lastCursor = null;
@@ -449,21 +455,26 @@ function randomBetween(min, max) {
   return min + Math.random() * (max - min);
 }
 
+let cachedViewportW = window.innerWidth || 520;
+let cachedViewportH = window.innerHeight || 520;
+let cachedCanvasRect = { left: 0, top: 0, width: cachedViewportW, height: cachedViewportH };
+let lastMouseCaptureSent = null;
+
 function getBounds(petWidth = PET_DEFAULT_SIZE, petHeight = PET_DEFAULT_SIZE) {
   const visLeft = visibleBounds ? visibleBounds.left : 0;
   const visTop = visibleBounds ? visibleBounds.top : 0;
-  const visRight = visibleBounds ? visibleBounds.right : window.innerWidth;
-  const visBottom = visibleBounds ? visibleBounds.bottom : window.innerHeight;
+  const visRight = visibleBounds ? visibleBounds.right : cachedViewportW;
+  const visBottom = visibleBounds ? visibleBounds.bottom : cachedViewportH;
 
   const minX = Math.max(CONFIG.marginPx, visLeft + 8);
   const maxX = Math.max(
     minX,
-    Math.min(window.innerWidth - petWidth - CONFIG.marginPx, visRight - petWidth - 8)
+    Math.min(cachedViewportW - petWidth - CONFIG.marginPx, visRight - petWidth - 8)
   );
   const minY = Math.max(CONFIG.marginPx, visTop + 8);
   const maxY = Math.max(
     minY,
-    Math.min(window.innerHeight - petHeight - CONFIG.marginPx, visBottom - petHeight - 8)
+    Math.min(cachedViewportH - petHeight - CONFIG.marginPx, visBottom - petHeight - 8)
   );
   return { minX, maxX, minY, maxY };
 }
@@ -944,11 +955,20 @@ function resizeCanvas() {
   const dpr = Math.min(window.devicePixelRatio || 1, 2);
   const width = window.innerWidth;
   const height = window.innerHeight;
+  cachedViewportW = width;
+  cachedViewportH = height;
 
-  canvas.width = Math.floor(width * dpr);
-  canvas.height = Math.floor(height * dpr);
+  const nextCanvasW = Math.floor(width * dpr);
+  const nextCanvasH = Math.floor(height * dpr);
+  const backingChanged = canvas.width !== nextCanvasW || canvas.height !== nextCanvasH;
+  if (backingChanged) {
+    canvas.width = nextCanvasW;
+    canvas.height = nextCanvasH;
+    rebuildStaticLayer(width, height, dpr);
+    lastRenderAt = 0;
+  }
   ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-  rebuildStaticLayer(width, height, dpr);
+  cachedCanvasRect = canvas.getBoundingClientRect();
 
   for (let i = 0; i < runtimePets.length; i += 1) {
     const pet = runtimePets[i];
@@ -976,10 +996,9 @@ function resizeCanvas() {
 }
 
 function getCanvasPoint(event) {
-  const rect = canvas.getBoundingClientRect();
-  const dpr = window.devicePixelRatio || 1;
-  const scaleX = canvas.width / dpr / rect.width;
-  const scaleY = canvas.height / dpr / rect.height;
+  const rect = cachedCanvasRect;
+  const scaleX = cachedViewportW / (rect.width || cachedViewportW);
+  const scaleY = cachedViewportH / (rect.height || cachedViewportH);
   return {
     x: (event.clientX - rect.left) * scaleX,
     y: (event.clientY - rect.top) * scaleY,
@@ -997,6 +1016,15 @@ function isPointOverPet(x, y) {
       y <= petTop + pet.height
     ) {
       return pet.id;
+    }
+    if (pet.model) {
+      const m = pet.model.measure();
+      const scaledR = m.hitRadius * (pet.height / m.height);
+      const cx = pet.x + pet.width / 2;
+      const cy = petTop + pet.height / 2;
+      if (Math.hypot(x - cx, y - cy) <= scaledR) {
+        return pet.id;
+      }
     }
   }
   return null;
@@ -1018,13 +1046,19 @@ function anyPetHovered() {
 }
 
 function updateMouseCapture() {
-  if (chatOpen || miniGame.open || adoptModalState.open) {
-    window.petAPI.setMouseCapture(true);
-    return;
-  }
-  window.petAPI.setMouseCapture(
-    Boolean(anyPetHovered() || proactiveHover || activityHover || snackHover || activeDrag)
+  const nextCapture = Boolean(
+    chatOpen ||
+      miniGame.open ||
+      adoptModalState.open ||
+      anyPetHovered() ||
+      proactiveHover ||
+      activityHover ||
+      snackHover ||
+      activeDrag
   );
+  if (nextCapture === lastMouseCaptureSent) return;
+  lastMouseCaptureSent = nextCapture;
+  window.petAPI.setMouseCapture(nextCapture);
 }
 
 function isPointOverActivityBubble(clientX, clientY) {
@@ -1264,7 +1298,7 @@ async function getMockReply(userText, context, onToken, onDone) {
       rule.patterns.some((pattern) => pattern.test(userText))
     );
     if (matched) {
-      text = pickRandom(matched.responses).replace(/\{PET_NAME\}/g, context.petName || 'Bolt');
+      text = pickRandom(matched.responses).replace(/\{PET_NAME\}/g, context.petName || 'Cybercat');
     } else if (Math.random() < 0.25) {
       text = `I'm parked here in ${context.state} mode—${pickRandom(FALLBACK_RESPONSES).toLowerCase()}`;
     } else {
@@ -2428,29 +2462,55 @@ function drawClosedEye(context, cx, cy) {
   context.stroke();
 }
 
+const TRAIT_KEYS = ['chatty', 'clingy', 'grumpy', 'curious', 'chill'];
+
 function getTargetEyeHue(traits, baseHue = TRAIT_HUES.chatty) {
-  const entries = Object.entries(traits).sort((a, b) => b[1] - a[1]);
-  const [topName, topVal] = entries[0] || ['chatty', 30];
-  if (topVal <= 40) return baseHue;
-  if (entries.every(([, v]) => v >= 40 && v <= 50)) return baseHue;
+  let topName = 'chatty';
+  let topVal = -1;
+  let allMid = true;
+  for (let i = 0; i < TRAIT_KEYS.length; i += 1) {
+    const k = TRAIT_KEYS[i];
+    const v = Number(traits?.[k]) || 0;
+    if (v > topVal) {
+      topVal = v;
+      topName = k;
+    }
+    if (v < 40 || v > 50) {
+      allMid = false;
+    }
+  }
+  if (topVal <= 40 || allMid) return baseHue;
 
   const targetHue = TRAIT_HUES[topName] ?? baseHue;
-  // Blend gradually from pet's base hue as trait climbs from 40 -> 65
   const strength = Math.min(1, Math.max(0, (topVal - 40) / 25));
   const diff = ((targetHue - baseHue + 540) % 360) - 180;
   return (baseHue + diff * strength + 360) % 360;
 }
 
+function clampColorLightness(val) {
+  return Math.min(95, Math.max(8, Math.round(val)));
+}
+
 function getDynamicColors(pet = getActiveChatPet()) {
   const hue = Math.round(pet ? pet.currentEyeHue : TRAIT_HUES.chatty);
   const combinedBrightness = currentEyeBrightness * currentFullscreenDim;
-  const clampL = (val) => Math.min(95, Math.max(8, Math.round(val)));
-  return {
-    accent: `hsl(${hue}, 67%, ${clampL(42 * combinedBrightness)}%)`,
-    hoverAccent: `hsl(${hue}, 100%, ${clampL(70 * combinedBrightness)}%)`,
-    eyeCore: `hsl(${hue}, 100%, ${clampL(88 * combinedBrightness)}%)`,
-    sleepZ: `hsl(${hue}, 80%, ${clampL(80 * combinedBrightness)}%)`,
+  const qBright = Math.round(combinedBrightness * 100);
+  const cacheKey = `${hue}:${qBright}`;
+  if (pet && pet._dynColorsKey === cacheKey && pet._dynColorsVal) {
+    return pet._dynColorsVal;
+  }
+  const b = qBright / 100;
+  const val = {
+    accent: `hsl(${hue}, 67%, ${clampColorLightness(42 * b)}%)`,
+    hoverAccent: `hsl(${hue}, 100%, ${clampColorLightness(70 * b)}%)`,
+    eyeCore: `hsl(${hue}, 100%, ${clampColorLightness(88 * b)}%)`,
+    sleepZ: `hsl(${hue}, 80%, ${clampColorLightness(80 * b)}%)`,
   };
+  if (pet) {
+    pet._dynColorsKey = cacheKey;
+    pet._dynColorsVal = val;
+  }
+  return val;
 }
 
 function drawHalfClosedEye(context, x, y, accentColor, eyeCoreColor, dimmed) {
@@ -2712,16 +2772,124 @@ function drawSnack(context) {
   context.restore();
 }
 
-function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true } = {}) {
+const STATE_MODEL_PARAMS = {
+  idle:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.05, tailWag: 0.65, circuitGlow: 0.95, squash: 0,    blush: 0,    tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0,    mouthOpen: 0 },
+  walk:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.25, tailWag: 0.95, circuitGlow: 1.05, squash: 0,    blush: 0,    tilt: 0.04,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.45, mouthOpen: 0 },
+  look:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.4,  tailWag: 0.7,  circuitGlow: 1.0,  squash: 0,    blush: 0,    tilt: 0.02,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.6,  mouthOpen: 0 },
+  sleep:   { eyeOpen: 0,    happySquint: 0, earPerk: -0.9, tailWag: 0.1,  circuitGlow: 0.35, squash: 0.05, blush: 0,    tilt: 0,     bodyScaleX: 1.03, bodyScaleY: 0.96, eyeLookX: 0,    mouthOpen: 0 },
+  chat:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.6,  tailWag: 0.85, circuitGlow: 1.15, squash: 0,    blush: 0.2,  tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.25, mouthOpen: 0.15 },
+  carried: { eyeOpen: 1,    happySquint: 0, earPerk: -0.6, tailWag: 0.4,  circuitGlow: 0.9,  squash: 0,    blush: 0,    tilt: -0.14, bodyScaleX: 0.96, bodyScaleY: 1.05, eyeLookX: 0,    mouthOpen: 0.2 },
+  react:   { eyeOpen: 1,    happySquint: 0, earPerk: 1.0,  tailWag: 1.1,  circuitGlow: 1.35, squash: 0,    blush: 0.25, tilt: 0.06,  bodyScaleX: 0.94, bodyScaleY: 1.08, eyeLookX: 0.2,  mouthOpen: 0.35 },
+  petted:  { eyeOpen: 0.2,  happySquint: 1, earPerk: 0.5,  tailWag: 1.2,  circuitGlow: 1.3,  squash: 0.75, blush: 0.85, tilt: 0,     bodyScaleX: 1.05, bodyScaleY: 0.95, eyeLookX: 0,    mouthOpen: 0.1 },
+  eating:  { eyeOpen: 0.95, happySquint: 0, earPerk: 0.75, tailWag: 1.1,  circuitGlow: 1.35, squash: 0.15, blush: 0.45, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.35, mouthOpen: 0.65 },
+};
+
+function syncPetModelParams(pet, state, nowMs, wallNowMs) {
+  if (!pet.model) return;
+  const preset = STATE_MODEL_PARAMS[state] || STATE_MODEL_PARAMS.idle;
+  const p = pet.model.params;
+
   const isHoverHighlighted = pet.hover && state !== 'sleep' && state !== 'carried';
+  const groggy = wallNowMs < meetingGroggyUntil;
+  const squashAmount = pet.squashT > 0 ? Math.sin(pet.squashT * Math.PI) : 0;
+
+  let eyeOpen = preset.eyeOpen;
+  if (groggy && state !== 'sleep') {
+    eyeOpen = 0.4;
+  } else if (pet.isBlinking && state !== 'sleep' && state !== 'petted') {
+    const t = pet.blinkProgressMs / 130;
+    eyeOpen = Math.max(0.08, Math.abs(Math.cos(t * Math.PI)) * preset.eyeOpen);
+  }
+
+  let earPerk = preset.earPerk;
+  let circuitGlow = preset.circuitGlow + (isHoverHighlighted ? 0.2 : 0);
+  let eyeBrightness = currentEyeBrightness * currentFullscreenDim;
+
+  if (pet.stats.energy < 25 || pet.stats.mood < 30) {
+    earPerk -= 0.45;
+    circuitGlow *= 0.65;
+    eyeBrightness *= 0.75;
+  }
+
+  let mouthOpen = preset.mouthOpen;
+  if (state === 'chat') {
+    const isStreaming = typeof activeStreamRequestId === 'string' && activeStreamRequestId.length > 0;
+    mouthOpen = isStreaming ? 0.15 + 0.65 * Math.abs(Math.sin(nowMs * 0.018)) : 0.1;
+  } else if (state === 'eating') {
+    if (pet.eatAnim.phase === 'chew') {
+      mouthOpen = 0.15 + 0.75 * Math.abs(Math.sin(pet.eatAnim.elapsedMs * 0.025));
+    } else if (pet.eatAnim.phase === 'pull') {
+      mouthOpen = 0.85;
+    }
+  }
+
+  // Mirror-safe gaze: positive eyeLookX is always forward in pet.facing direction
+  let eyeLookX = preset.eyeLookX;
+  let eyeLookY = 0;
+  if (lastCursor && state !== 'sleep' && state !== 'petted') {
+    const cx = pet.x + pet.width / 2;
+    const cy = pet.y + pet.height / 2;
+    const dxLocal = (lastCursor.x - cx) * pet.facing;
+    const dyLocal = lastCursor.y - cy;
+    eyeLookX = Math.max(-1, Math.min(1, dxLocal / 90));
+    eyeLookY = Math.max(-1, Math.min(1, dyLocal / 90));
+  }
+
+  let tilt = preset.tilt;
+  if (state === 'petted') {
+    tilt = pet.petRockAngle;
+  } else if (pet.reactTiltUntil > wallNowMs) {
+    tilt = 0.06;
+  }
+
+  const traitHueOffset = (pet.currentEyeHue - 180) * 0.6;
+
+  p.bobPhase = pet.bobPhaseMs;
+  p.bobAmp = (CONFIG.bob[state] || CONFIG.bob.idle).amp;
+  p.bodyScaleX = preset.bodyScaleX + squashAmount * 0.1;
+  p.bodyScaleY = preset.bodyScaleY - squashAmount * 0.12;
+  p.tilt = tilt;
+  p.facing = pet.facing;
+  p.eyeOpen = eyeOpen;
+  p.happySquint = preset.happySquint;
+  p.eyeLookX = eyeLookX;
+  p.eyeLookY = eyeLookY;
+  p.eyeHue = traitHueOffset;
+  p.eyeBrightness = eyeBrightness;
+  p.mouthOpen = mouthOpen;
+  p.earPerk = Math.max(-1, Math.min(1, earPerk));
+  p.tailPhase = pet.tailPhase || 0;
+  p.tailWag = preset.tailWag;
+  p.circuitGlow = circuitGlow * (0.94 + 0.06 * Math.sin(nowMs * 0.003));
+  p.footPhase = state === 'walk' ? pet.footPhase || 0 : 0;
+  p.squash = preset.squash;
+  p.blush = preset.blush;
+}
+
+function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true, nowMs = performance.now(), wallNowMs = Date.now() } = {}) {
   const dynColors = getDynamicColors(pet);
+  const shakeOffsetX = pet.refuseHeadShakeMs > 0 ? Math.sin(pet.refuseHeadShakeMs * 0.045) * 4 : 0;
+  const cx = x + width / 2 + shakeOffsetX;
+  const anchorY = y + height;
+
+  if (pet.model) {
+    const m = pet.model.measure();
+    const scale = height / m.height;
+    syncPetModelParams(pet, state, nowMs, wallNowMs);
+    pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.facing });
+
+    if (drawWorldOverlays) {
+      drawSleepParticles(pet, context, dynColors.sleepZ);
+      drawHungerThoughtBubble(pet, context);
+    }
+    return;
+  }
+
+  const isHoverHighlighted = pet.hover && state !== 'sleep' && state !== 'carried';
   const accentColor = isHoverHighlighted ? dynColors.hoverAccent : dynColors.accent;
   const squashAmount = pet.squashT > 0 ? Math.sin(pet.squashT * Math.PI) : 0;
   const scaleY = 1 - 0.15 * squashAmount;
   const scaleX = 1 + 0.1 * squashAmount;
-  const shakeOffsetX = pet.refuseHeadShakeMs > 0 ? Math.sin(pet.refuseHeadShakeMs * 0.045) * 4 : 0;
-  const cx = x + width / 2 + shakeOffsetX;
-  const anchorY = y + height;
 
   context.save();
 
@@ -2954,6 +3122,31 @@ function updatePetVisualDynamics(pet, dtMs) {
   } else {
     pet.currentEyeHue = (pet.currentEyeHue + Math.sign(deltaHue) * maxHueStep + 360) % 360;
   }
+
+  const preset = STATE_MODEL_PARAMS[pet.current] || STATE_MODEL_PARAMS.idle;
+  pet.tailPhase = (pet.tailPhase || 0) + (dtMs / 1000) * 3.2 * (preset.tailWag || 0.5);
+  if (pet.current === 'walk') {
+    pet.footPhase = (pet.footPhase || 0) + (dtMs / 1000) * 15;
+  }
+
+  if (pet.current !== 'sleep' && pet.current !== 'petted') {
+    if (pet.isBlinking) {
+      pet.blinkProgressMs += dtMs;
+      if (pet.blinkProgressMs >= 130) {
+        pet.isBlinking = false;
+        pet.blinkProgressMs = 0;
+        pet.blinkTimerMs = 2800 + Math.random() * 2800;
+      }
+    } else {
+      pet.blinkTimerMs -= dtMs;
+      if (pet.blinkTimerMs <= 0) {
+        pet.isBlinking = true;
+        pet.blinkProgressMs = 0;
+      }
+    }
+  } else {
+    pet.isBlinking = false;
+  }
 }
 
 function updateGlobalVisualDynamics(dtMs) {
@@ -3168,15 +3361,19 @@ function flushPendingPointerEvent() {
   }
 
   if (gestureSession) {
-    const coalesced =
-      typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
-    if (coalesced && coalesced.length > 0) {
-      for (let i = 0; i < coalesced.length; i += 1) {
-        if (!gestureSession) break;
-        GestureRecognizer.onMove(gestureSession, coalesced[i].screenX, coalesced[i].screenY);
-      }
-    } else {
+    if (gestureSession.dragStarted && !gestureSession.localDrag) {
       GestureRecognizer.onMove(gestureSession, event.screenX, event.screenY);
+    } else {
+      const coalesced =
+        typeof event.getCoalescedEvents === 'function' ? event.getCoalescedEvents() : null;
+      if (coalesced && coalesced.length > 0) {
+        for (let i = 0; i < coalesced.length; i += 1) {
+          if (!gestureSession) break;
+          GestureRecognizer.onMove(gestureSession, coalesced[i].screenX, coalesced[i].screenY);
+        }
+      } else {
+        GestureRecognizer.onMove(gestureSession, event.screenX, event.screenY);
+      }
     }
     return;
   }
@@ -3206,14 +3403,15 @@ function animate(nowMs) {
 
   flushPendingPointerEvent();
 
-  const targetIntervalMs = isAnyPetAnimating() ? 1000 / 60 : 1000 / 30;
-  if (lastRenderAt > 0 && nowMs - lastRenderAt < targetIntervalMs - 1.5) {
+  const targetIntervalMs = activeDrag !== null ? 0 : isAnyPetAnimating() ? 1000 / 60 : 1000 / 30;
+  if (targetIntervalMs > 0 && lastRenderAt > 0 && nowMs - lastRenderAt < targetIntervalMs - 1.5) {
     rafId = requestAnimationFrame(animate);
     return;
   }
   lastRenderAt = nowMs;
 
   const frameStartMs = performance.now();
+  const wallNowMs = Date.now();
   const rawDt = nowMs - lastFrameTime;
   const dtMs = Math.min(CONFIG.maxDtMs, Math.max(0, rawDt));
   lastFrameTime = nowMs;
@@ -3247,14 +3445,18 @@ function animate(nowMs) {
     setHoverState(isPointOverPet(lastCursor.x, lastCursor.y));
   }
 
-  ctx.clearRect(0, 0, window.innerWidth, window.innerHeight);
+  ctx.clearRect(0, 0, cachedViewportW, cachedViewportH);
   diagDrawCallCount += 1;
   if (staticLayerHasContent) {
-    ctx.drawImage(staticLayerCanvas, 0, 0, window.innerWidth, window.innerHeight);
+    ctx.drawImage(staticLayerCanvas, 0, 0, cachedViewportW, cachedViewportH);
     diagDrawCallCount += 1;
   }
-  for (const pet of runtimePets) {
-    drawRobot(pet, pet.current, ctx, pet.x, pet.y + pet.currentBobOffset, pet.width, pet.height);
+  for (let i = 0; i < runtimePets.length; i += 1) {
+    const pet = runtimePets[i];
+    drawRobot(pet, pet.current, ctx, pet.x, pet.y + pet.currentBobOffset, pet.width, pet.height, {
+      nowMs,
+      wallNowMs,
+    });
     diagDrawCallCount += 1;
   }
   drawSnack(ctx);
@@ -3387,7 +3589,8 @@ function dropSnack() {
     }
   }
 
-  if (closestPet && closestDist <= CONFIG.snackFeedRadiusPx) {
+  const feedRadius = closestPet?.model?.measure?.().dropRadius ?? CONFIG.snackFeedRadiusPx;
+  if (closestPet && closestDist <= feedRadius) {
     recordInteraction(closestPet);
     closestPet.lastEngagedAt = Date.now();
     if (closestPet.stats.hunger < 20) {
@@ -3672,9 +3875,11 @@ const GestureRecognizer = {
     gs.maxDistPx = Math.max(gs.maxDistPx, dist);
 
     const dx = screenX - gs.prevScreenX;
-    if (Math.abs(dx) >= 2) {
+    const canSampleReversal = !(gs.dragStarted && !gs.localDrag && gs.locked === 'drag');
+    if (canSampleReversal && Math.abs(dx) >= 2) {
       const dirX = Math.sign(dx);
-      if (gs.lastDirX !== 0 && dirX !== gs.lastDirX && Math.abs(dx) > 4) {
+      const revThreshold = gs.dragStarted && !gs.localDrag ? 10 : 4;
+      if (gs.lastDirX !== 0 && dirX !== gs.lastDirX && Math.abs(dx) > revThreshold) {
         gs.strokeReversals += 1;
       }
       gs.lastDirX = dirX;
@@ -3686,7 +3891,10 @@ const GestureRecognizer = {
       }
     }
 
-    if (gs.maxDistPx > CONFIG.petMaxDragDistPx && gs.locked !== 'pet') {
+    if (
+      (gs.maxDistPx > CONFIG.petMaxDragDistPx || (gs.maxDistPx > 24 && gs.strokeReversals < 2)) &&
+      gs.locked !== 'pet'
+    ) {
       gs.locked = 'drag';
     } else if (
       gs.strokeReversals >= 3 &&
@@ -3922,6 +4130,18 @@ document.addEventListener('mousedown', (event) => {
   }
   if (activeProactiveBubble && !proactiveBubble.contains(event.target)) {
     dismissProactiveBubble({ outcomeDismissed: false });
+  }
+});
+
+canvas.addEventListener('pointerdown', (event) => {
+  if (event.button !== 0 || miniGame.open || adoptModalState.open) return;
+  const point = getCanvasPoint(event);
+  if (isPointOverSnack(point.x, point.y) || isPointOverPet(point.x, point.y)) {
+    try {
+      canvas.setPointerCapture(event.pointerId);
+    } catch {
+      // Ignore synthetic events without active pointerId
+    }
   }
 });
 

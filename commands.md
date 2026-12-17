@@ -49,8 +49,8 @@ All slash commands below are entered directly in the robot's chat input (`#chat-
 
 | Shortcut / Gesture | Action |
 | :--- | :--- |
-| `Ctrl+Alt+S` (`Cmd+Alt+S`) | Spawns a draggable snack sprite (`Give Bolt a snack`). |
-| `Ctrl+Alt+B` (`Cmd+Alt+B`) | Recovers the window onto the primary display (`Bring Bolt back`) and overrides meeting hide until the next tick. |
+| `Ctrl+Alt+S` (`Cmd+Alt+S`) | Spawns a draggable snack sprite (`Give Cybercat a snack`). |
+| `Ctrl+Alt+B` (`Cmd+Alt+B`) | Recovers the window onto the primary display (`Bring Cybercat back`) and overrides meeting hide until the next tick. |
 | `F12` | Toggles the diagnostics debug overlay (when focused; also available in tray). |
 | `Esc` | Closes the open chat bubble, mini-game modal, or adopt modal. |
 | Single click on robot | Opens chat with that robot (or focuses chat if already open). |

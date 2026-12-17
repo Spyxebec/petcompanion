@@ -223,9 +223,9 @@ const LLM_CONFIG = {
 
 // Single clearly marked personality prompt so voice can be rewritten in one place
 const PET_PERSONALITY =
-  'You are Bolt, a small desk robot companion. Talk naturally, warmly, and casually like a real person — ' +
-  'in short, punchy sentences. Keep a light, charming touch of being a tiny desk bot (hanging out near the cursor or wanting a snack), ' +
-  'but do NOT force robot clichés: avoid "beep boop", "circuits", "processors", "sensors", "human", or reciting stats unless asked.';
+  'You are Cybercat, a small desk cyber-cat companion. Talk naturally, warmly, and casually like a real person — ' +
+  'in short, punchy sentences. Keep a light, charming touch of being a tiny cyber-cat hanging out near the cursor or wanting a snack, ' +
+  'but do NOT force clichés: avoid "beep boop", "meow" spam, "circuits", "processors", "sensors", "human", or reciting stats unless asked.';
 
 const activeStreams = new Map();
 const LLM_QUEUE_TIMEOUT_MS = 10000;
@@ -482,7 +482,7 @@ function createDefaultPet(overrides = {}, now = Date.now()) {
   const id = typeof overrides.id === 'string' && overrides.id.trim() ? overrides.id.trim() : generatePetId();
   return {
     id,
-    name: typeof overrides.name === 'string' && overrides.name.trim() ? overrides.name.trim() : 'Bolt',
+    name: typeof overrides.name === 'string' && overrides.name.trim() ? overrides.name.trim() : 'Cybercat',
     baseHue: Number.isFinite(overrides.baseHue) ? overrides.baseHue : 180,
     personalitySeed: typeof overrides.personalitySeed === 'string' ? overrides.personalitySeed : null,
     position:
@@ -522,15 +522,18 @@ function sanitizePet(rawPet, now = Date.now()) {
   const stats = rawPet.stats && typeof rawPet.stats === 'object' ? rawPet.stats : {};
   const facts = rawPet.facts && typeof rawPet.facts === 'object' ? rawPet.facts : {};
   const defaults = createDefaultPet({}, now);
-  const name =
+  const rawName =
     typeof rawPet.name === 'string' && rawPet.name.trim()
       ? rawPet.name.trim()
       : typeof rawPet.petName === 'string' && rawPet.petName.trim()
         ? rawPet.petName.trim()
         : defaults.name;
+  const resolvedId = typeof rawPet.id === 'string' && rawPet.id.trim() ? rawPet.id.trim() : defaults.id;
+  const name =
+    rawName === 'Bolt' && (resolvedId === 'pet-1' || resolvedId === 'pet-default') ? 'Cybercat' : rawName;
 
   return {
-    id: typeof rawPet.id === 'string' && rawPet.id.trim() ? rawPet.id.trim() : defaults.id,
+    id: resolvedId,
     name,
     baseHue: Number.isFinite(rawPet.baseHue) ? ((rawPet.baseHue % 360) + 360) % 360 : 180,
     personalitySeed: typeof rawPet.personalitySeed === 'string' ? rawPet.personalitySeed : null,
@@ -588,7 +591,7 @@ function sanitizePet(rawPet, now = Date.now()) {
 }
 
 function createDefaultState(now = Date.now()) {
-  const firstPet = createDefaultPet({ id: 'pet-1', name: 'Bolt', baseHue: 180 }, now);
+  const firstPet = createDefaultPet({ id: 'pet-1', name: 'Cybercat', baseHue: 180 }, now);
   return {
     version: STATE_VERSION,
     window: null,
@@ -676,7 +679,7 @@ function sanitizeState(raw, now = Date.now()) {
     const migratedPet = sanitizePet(
       {
         id: 'pet-1',
-        name: raw.petName || 'Bolt',
+        name: raw.petName === 'Bolt' ? 'Cybercat' : raw.petName || 'Cybercat',
         baseHue: 180,
         createdAt: raw.createdAt,
         lastSeenAt: raw.lastSeenAt,
@@ -1633,7 +1636,7 @@ function applyAwarenessTransitions(snapshot, now = Date.now()) {
     if (!hiddenByMeeting) {
       hiddenByMeeting = true;
       hideWindowToTray();
-      if (tray) tray.setToolTip('Bolt is quiet (meeting)');
+      if (tray) tray.setToolTip('Cybercat is quiet (meeting)');
     }
   } else {
     meetingEscapeOverride = false;
@@ -1651,7 +1654,7 @@ function applyAwarenessTransitions(snapshot, now = Date.now()) {
           }
           scheduleSave();
         }
-        if (tray) tray.setToolTip('Bolt — Desktop Pet');
+        if (tray) tray.setToolTip('Cybercat — Desktop Pet');
         showWindowFromTray();
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pet:meeting-ended');
@@ -1703,7 +1706,7 @@ const ScreenAwareness = {
       }
       if (hiddenByMeeting) {
         hiddenByMeeting = false;
-        if (tray) tray.setToolTip('Bolt — Desktop Pet');
+        if (tray) tray.setToolTip('Cybercat — Desktop Pet');
         showWindowFromTray();
       }
       return currentAwareness;
@@ -1875,9 +1878,9 @@ async function promptActivityOptInIfNeeded() {
       defaultId: 0,
       cancelId: 1,
       title: 'Enable Activity Awareness',
-      message: 'Let Bolt notice your current app category?',
+      message: 'Let Cybercat notice your current app category?',
       detail:
-        'Bolt only looks at coarse app categories (such as coding, docs, browser, or media) and session durations.\n\n' +
+        'Cybercat only looks at coarse app categories (such as coding, docs, browser, or media) and session durations.\n\n' +
         'Raw window titles, URLs, emails, and document names are NEVER persisted, logged, or sent to the AI.',
     }
   );
@@ -2676,7 +2679,7 @@ function getDominantTraits(traits) {
   return [top.name];
 }
 
-function buildPersonalitySummary(traits, { suppressTraits = [], petName = 'Bolt' } = {}) {
+function buildPersonalitySummary(traits, { suppressTraits = [], petName = 'Cybercat' } = {}) {
   const dominant = getDominantTraits(traits).filter((name) => !suppressTraits.includes(name));
   if (dominant.length === 0) return '';
 
@@ -2712,13 +2715,13 @@ function buildTimeOfDayPrompt(period, traits) {
 }
 
 function buildSystemPrompt(context = {}) {
-  const petName = context.petName || 'Bolt';
+  const petName = context.petName || 'Cybercat';
   const currentState = context.state || 'awake';
   const stats = context.stats || {};
   const facts = context.facts || {};
   const timePeriod = context.timePeriod || getTimePeriod();
   const cleanTraits = sanitizeTraits(context.traits);
-  const parts = [PET_PERSONALITY.replace('Bolt', petName)];
+  const parts = [PET_PERSONALITY.replace('Cybercat', petName)];
 
   // Order: base personality -> traits -> time-of-day -> current stats/state
   const suppressGrumpy = cleanTraits.grumpy > 60 && timePeriod === 'late_night';
@@ -3451,7 +3454,7 @@ function toggleWindowVisibility() {
     if (hiddenByMeeting) {
       meetingEscapeOverride = true;
       hiddenByMeeting = false;
-      if (tray) tray.setToolTip('Bolt — Desktop Pet');
+      if (tray) tray.setToolTip('Cybercat — Desktop Pet');
     }
     showWindowFromTray();
   }
@@ -3512,7 +3515,7 @@ function buildTrayMenu(contextPetId = null) {
   const dominant = getDominantTraits(activePet?.traits);
   const personalityLabel = dominant.length > 0 ? dominant.join(' + ') : 'neutral';
   const petsList = Array.isArray(persistedState?.pets) ? persistedState.pets : [];
-  const petsLabel = petsList.length > 0 ? petsList.map((p) => p.name).join(', ') : 'Bolt';
+  const petsLabel = petsList.length > 0 ? petsList.map((p) => p.name).join(', ') : 'Cybercat';
 
   const orderedForRemove = contextPetId
     ? [
@@ -3553,7 +3556,7 @@ function buildTrayMenu(contextPetId = null) {
 
   return Menu.buildFromTemplate([
     {
-      label: `Talk to ${activePet?.name || 'Bolt'}`,
+      label: `Talk to ${activePet?.name || 'Cybercat'}`,
       click: () => {
         showWindowFromTray({ focus: true });
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3581,8 +3584,8 @@ function buildTrayMenu(contextPetId = null) {
     },
     {
       label: isActivePetSleeping
-        ? `Wake ${activePet?.name || 'Bolt'} up`
-        : `Put ${activePet?.name || 'Bolt'} to sleep`,
+        ? `Wake ${activePet?.name || 'Cybercat'} up`
+        : `Put ${activePet?.name || 'Cybercat'} to sleep`,
       click: () => {
         showWindowFromTray({ focus: false });
         if (mainWindow && !mainWindow.isDestroyed()) {
@@ -3594,12 +3597,12 @@ function buildTrayMenu(contextPetId = null) {
       },
     },
     {
-      label: 'Give Bolt a snack',
+      label: 'Give Cybercat a snack',
       accelerator: 'CommandOrControl+Alt+S',
       click: () => triggerSnackSpawn(),
     },
     {
-      label: 'Bring Bolt back',
+      label: 'Bring Cybercat back',
       accelerator: 'CommandOrControl+Alt+B',
       click: () => bringBoltBack(),
     },
@@ -3738,8 +3741,8 @@ function buildTrayMenu(contextPetId = null) {
           buttons: ['Reset', 'Cancel'],
           defaultId: 1,
           cancelId: 1,
-          title: 'Reset Bolt Stats',
-          message: 'Reset Bolt’s energy, hunger, and mood back to defaults?',
+          title: 'Reset Cybercat Stats',
+          message: 'Reset Cybercat’s energy, hunger, and mood back to defaults?',
         });
         if (result.response !== 0 || !persistedState) return;
 
@@ -3794,7 +3797,7 @@ function buildTrayMenu(contextPetId = null) {
 function createTray() {
   if (tray) return tray;
   tray = new Tray(loadTrayIcon());
-  tray.setToolTip('Bolt — Desktop Pet');
+  tray.setToolTip('Cybercat — Desktop Pet');
 
   tray.on('click', () => {
     toggleWindowVisibility();
@@ -3869,7 +3872,7 @@ function bringBoltBack() {
   if (hiddenByMeeting) {
     meetingEscapeOverride = true;
     hiddenByMeeting = false;
-    if (tray) tray.setToolTip('Bolt — Desktop Pet');
+    if (tray) tray.setToolTip('Cybercat — Desktop Pet');
   }
   const centered = getCenteredWindowPosition();
   mainWindow.setPosition(centered.x, centered.y);
@@ -4082,13 +4085,14 @@ function registerIpcHandlers() {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     mainWindow.setIgnoreMouseEvents(false);
     const [windowX, windowY] = mainWindow.getPosition();
-    // Note: DOM screenX/screenY are in CSS px while getPosition/setPosition use DIP.
-    // On mixed-DPI multi-monitor setups they can diverge; fallback is screen.getCursorScreenPoint() in main.
+    const cursorPt = screen.getCursorScreenPoint();
     dragOrigin = {
       windowX,
       windowY,
-      cursorX: Number(screenX) || 0,
-      cursorY: Number(screenY) || 0,
+      lastX: windowX,
+      lastY: windowY,
+      cursorX: Number.isFinite(cursorPt?.x) ? cursorPt.x : Number(screenX) || 0,
+      cursorY: Number.isFinite(cursorPt?.y) ? cursorPt.y : Number(screenY) || 0,
       petRect: petRect || null,
       petId: petId || persistedState?.activeChatPetId || null,
     };
@@ -4096,8 +4100,9 @@ function registerIpcHandlers() {
 
   ipcMain.on('pet:drag-move', (_event, { screenX, screenY } = {}) => {
     if (!dragOrigin || !mainWindow || mainWindow.isDestroyed()) return;
-    const curX = Number(screenX) || dragOrigin.cursorX;
-    const curY = Number(screenY) || dragOrigin.cursorY;
+    const cursorPt = screen.getCursorScreenPoint();
+    const curX = Number.isFinite(cursorPt?.x) ? cursorPt.x : Number(screenX) || dragOrigin.cursorX;
+    const curY = Number.isFinite(cursorPt?.y) ? cursorPt.y : Number(screenY) || dragOrigin.cursorY;
     const rawX = dragOrigin.windowX + (curX - dragOrigin.cursorX);
     const rawY = dragOrigin.windowY + (curY - dragOrigin.cursorY);
 
@@ -4106,7 +4111,16 @@ function registerIpcHandlers() {
       x: Math.round(curX),
       y: Math.round(curY),
     });
-    mainWindow.setPosition(clamped.x, clamped.y);
+    if (clamped.x !== dragOrigin.lastX || clamped.y !== dragOrigin.lastY) {
+      dragOrigin.lastX = clamped.x;
+      dragOrigin.lastY = clamped.y;
+      mainWindow.setBounds({
+        x: clamped.x,
+        y: clamped.y,
+        width: WINDOW_SIZE,
+        height: WINDOW_SIZE,
+      });
+    }
   });
 
   ipcMain.on('pet:drag-end', (_event, payload = {}) => {
@@ -4132,7 +4146,12 @@ function registerIpcHandlers() {
   ipcMain.on('pet:drag-cancel', () => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
     if (dragOrigin) {
-      mainWindow.setPosition(dragOrigin.windowX, dragOrigin.windowY);
+      mainWindow.setBounds({
+        x: dragOrigin.windowX,
+        y: dragOrigin.windowY,
+        width: WINDOW_SIZE,
+        height: WINDOW_SIZE,
+      });
       dragOrigin = null;
     }
     sendVisibleBounds();

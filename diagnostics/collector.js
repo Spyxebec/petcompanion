@@ -85,6 +85,8 @@ function createDiagnosticsCollector({
   let prevSampleAt = null;
   let probeCountWindow = 0;
   let lastProbeCountPerMin = 0;
+  let lastOllamaCheckAt = 0;
+  let lastOllamaRssMb = null;
   let rendererMetrics = {
     fps: 0,
     renderFrameMs: 0,
@@ -191,7 +193,15 @@ function createDiagnosticsCollector({
     lastProbeCountPerMin = probeCountWindow;
     probeCountWindow = 0;
 
-    const ollamaRssMb = await queryOllamaRssMb();
+    const queueDepth = typeof getLlmQueueDepth === 'function' ? getLlmQueueDepth() : 0;
+    // Avoid spawning tasklist every 60s when Ollama wasn't recently seen and queue is empty
+    const shouldCheckOllama =
+      queueDepth > 0 || lastOllamaRssMb !== null || now - lastOllamaCheckAt >= 180000;
+    if (shouldCheckOllama) {
+      lastOllamaCheckAt = now;
+      lastOllamaRssMb = await queryOllamaRssMb();
+    }
+    const ollamaRssMb = lastOllamaRssMb;
 
     const entry = {
       ts: now,
@@ -203,7 +213,7 @@ function createDiagnosticsCollector({
       fps: rendererMetrics.fps,
       renderFrameMs: rendererMetrics.renderFrameMs,
       dpr: rendererMetrics.dpr,
-      llmQueueDepth: typeof getLlmQueueDepth === 'function' ? getLlmQueueDepth() : 0,
+      llmQueueDepth: queueDepth,
       probeCountPerMin: lastProbeCountPerMin,
       ollamaRssMb,
     };
@@ -221,7 +231,7 @@ function createDiagnosticsCollector({
       canvasDrawCallsPerSec: rendererMetrics.canvasDrawCallsPerSec,
       dpr: rendererMetrics.dpr,
       pets: typeof getPetStates === 'function' ? getPetStates() : [],
-      llmQueueDepth: typeof getLlmQueueDepth === 'function' ? getLlmQueueDepth() : 0,
+      llmQueueDepth: queueDepth,
       lastProactiveDecision:
         typeof getLastProactiveDecision === 'function' ? getLastProactiveDecision() : 'none',
       lastActivityDecision:
