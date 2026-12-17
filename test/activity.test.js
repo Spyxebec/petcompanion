@@ -1,0 +1,315 @@
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  redactTitle,
+  classifyApp,
+  extractBrowserSiteKey,
+  createActivityAnalyzer,
+} = require('../activity/analyzer');
+const {
+  isWithinQuietHours,
+  shouldComment,
+  recordCommentResult,
+  postProcessActivityReply,
+} = require('../activity/gate');
+const { createActivitySampler } = require('../activity/sampler');
+const {
+  createDefaultActivityAwareness,
+  validateActivitySettingsPatch,
+  migrateStateV8ToV9,
+} = require('../activity/state-v9');
+const { redactSecretsDeep } = require('../diagnostics/collector');
+
+test('redactTitle redacts emails, URLs, quoted strings, long digits, and truncates <= 40 chars', () => {
+  const fixtures = [
+    ['Inbox (3) - alice@example.com - Gmail', '[email]'],
+    ['https://secret.internal.corp/token/abc123 - Chrome', '[url]'],
+    ['Reviewing github.com/acme/private-repo/pull/42', '[url]'],
+    ['Editing "Project Phoenix Roadmap" v2', '[quoted]'],
+    ["Notes on 'Confidential Salary 2026' draft", '[quoted]'],
+    ['Order #9988776655 confirmation page', '[num]'],
+    ['Pay 123456 to bob.smith@company.co.uk via https://pay.example.com/x', '[email]'],
+    ['A very long document title that definitely exceeds forty characters easily', null],
+    ['   spaced   out   title   ', 'spaced out title'],
+    ['', ''],
+    [null, ''],
+    ['Ticket 44556677 - "User Crash" - dev@app.io', '[num]'],
+  ];
+
+  for (const [input, expectedToken] of fixtures) {
+    const res = redactTitle(input);
+    assert.ok(res.length <= 40, `Expected <= 40 chars, got ${res.length}: ${res}`);
+    assert.ok(!/@/.test(res), `Leaked email in: ${res}`);
+    assert.ok(!/https?:\/\//i.test(res), `Leaked URL in: ${res}`);
+    assert.ok(!/\b\d{4,}\b/.test(res), `Leaked digit run in: ${res}`);
+    if (expectedToken) {
+      assert.ok(
+        res.includes(expectedToken) || res === expectedToken,
+        `Expected "${expectedToken}" in "${res}"`
+      );
+    }
+  }
+});
+
+test('classifyApp and extractBrowserSiteKey classify known apps and sites', () => {
+  assert.equal(classifyApp('Code.exe'), 'coding');
+  assert.equal(classifyApp('chrome'), 'browser');
+  assert.equal(classifyApp('Discord.exe'), 'comms');
+  assert.equal(classifyApp('Spotify'), 'media');
+  assert.equal(classifyApp('cs2.exe'), 'games');
+  assert.equal(classifyApp('WINWORD.EXE'), 'docs');
+  assert.equal(classifyApp('Figma'), 'design');
+  assert.equal(classifyApp('random_unknown_app'), 'unknown');
+
+  assert.equal(extractBrowserSiteKey('YouTube - Google Chrome'), 'youtube');
+  assert.equal(extractBrowserSiteKey('Inbox (3) - a@b.com - Gmail'), 'gmail');
+  assert.equal(extractBrowserSiteKey('Some Private Intranet Page'), null);
+});
+
+test('analyzer detects all 8 event types and ignores unknown apps', () => {
+  const analyzer = createActivityAnalyzer();
+  const base = 1_700_000_000_000;
+  const min = 60 * 1000;
+
+  // Unknown app produces no event
+  assert.deepEqual(analyzer.processSample({ ts: base, app: 'mystery.exe', idleSec: 0 }), []);
+
+  // long_focus (coding >= 30m)
+  analyzer.processSample({ ts: base + 1 * min, app: 'code', idleSec: 0 });
+  const focusEvs = analyzer.processSample({ ts: base + 32 * min, app: 'code', idleSec: 0 });
+  assert.ok(focusEvs.some((e) => e.type === 'long_focus' && e.category === 'coding'));
+
+  // focus_ended when leaving long_focus
+  const endEvs = analyzer.processSample({ ts: base + 33 * min, app: 'chrome', idleSec: 0 });
+  assert.ok(endEvs.some((e) => e.type === 'focus_ended' && e.category === 'coding'));
+
+  // returned_to_work after >= 10m away
+  const retEvs = analyzer.processSample({ ts: base + 45 * min, app: 'code', idleSec: 0 });
+  assert.ok(retEvs.some((e) => e.type === 'returned_to_work' && e.category === 'coding'));
+
+  // social_during_work during morning-afternoon
+  analyzer.processSample({ ts: base + 46 * min, app: 'discord', idleSec: 0 }, { timePeriod: 'afternoon' });
+  const socEvs = analyzer.processSample(
+    { ts: base + 48 * min, app: 'discord', idleSec: 0 },
+    { timePeriod: 'afternoon' }
+  );
+  assert.ok(socEvs.some((e) => e.type === 'social_during_work' && e.category === 'comms'));
+
+  // late_media during night/late_night
+  analyzer.processSample({ ts: base + 49 * min, app: 'spotify', idleSec: 0 }, { timePeriod: 'night' });
+  const lateEvs = analyzer.processSample(
+    { ts: base + 51 * min, app: 'spotify', idleSec: 0 },
+    { timePeriod: 'night' }
+  );
+  assert.ok(lateEvs.some((e) => e.type === 'late_media' && e.category === 'media'));
+
+  // game_ended
+  analyzer.processSample({ ts: base + 52 * min, app: 'cs2', idleSec: 0 });
+  const gameEndEvs = analyzer.processSample({ ts: base + 60 * min, app: 'code', idleSec: 0 });
+  assert.ok(gameEndEvs.some((e) => e.type === 'game_ended' && e.category === 'games'));
+
+  // long_idle (idle >= 10m)
+  const idleEvs = analyzer.processSample({ ts: base + 75 * min, app: 'code', idleSec: 620 });
+  assert.ok(idleEvs.some((e) => e.type === 'long_idle'));
+
+  // switch_storm (>= 8 switches in 10m)
+  const stormAnalyzer = createActivityAnalyzer();
+  const apps = ['code', 'chrome', 'discord', 'spotify', 'winword', 'figma', 'code', 'chrome', 'discord', 'spotify'];
+  let sawStorm = false;
+  for (let i = 0; i < apps.length; i += 1) {
+    const evs = stormAnalyzer.processSample({ ts: base + i * 20_000, app: apps[i], idleSec: 0 });
+    if (evs.some((e) => e.type === 'switch_storm')) sawStorm = true;
+  }
+  assert.ok(sawStorm, 'Expected switch_storm after >= 8 switches in 10m');
+});
+
+test('gate enforces hard suppresses, cooldowns, budgets, multipliers, and SKIP preserves cooldown', () => {
+  const now = 1_700_000_000_000;
+  const ev = { type: 'long_focus', category: 'coding', durationMin: 35, salience: 0.7 };
+  const baseCtx = {
+    now,
+    enabled: true,
+    verbosity: 'normal',
+    timePeriod: 'afternoon',
+    currentApp: 'code',
+    budgetState: {},
+  };
+
+  assert.equal(shouldComment(ev, { ...baseCtx, enabled: false }).reason, 'disabled');
+  assert.equal(shouldComment(ev, { ...baseCtx, dnd: true }).reason, 'dnd');
+  assert.equal(shouldComment(ev, { ...baseCtx, quietHoursActive: true }).reason, 'quiet_hours');
+  assert.equal(shouldComment(ev, { ...baseCtx, isMeeting: true }).reason, 'meeting');
+  assert.equal(shouldComment(ev, { ...baseCtx, isFullscreen: true }).reason, 'fullscreen');
+  assert.equal(shouldComment(ev, { ...baseCtx, isScreenSharing: true }).reason, 'screen_sharing');
+  assert.equal(shouldComment(ev, { ...baseCtx, windowHidden: true }).reason, 'window_hidden');
+  assert.equal(shouldComment(ev, { ...baseCtx, batteryPct: 15 }).reason, 'low_battery');
+  assert.equal(
+    shouldComment(ev, { ...baseCtx, mutedCategories: { coding: now + 10000 } }).reason,
+    'muted_category'
+  );
+  assert.equal(
+    shouldComment(ev, { ...baseCtx, excludedApps: ['code'] }).reason,
+    'excluded_app'
+  );
+
+  // Normal salience 0.7 >= 0.55 passes
+  const okRes = shouldComment(ev, baseCtx);
+  assert.equal(okRes.allowed, true);
+  assert.equal(okRes.score, 0.7);
+
+  // Rare verbosity 0.7 * 0.5 = 0.35 < 0.55 fails
+  assert.equal(shouldComment(ev, { ...baseCtx, verbosity: 'rare' }).allowed, false);
+
+  // late_night 0.7 * 0.6 = 0.42 < 0.55 fails
+  assert.equal(shouldComment(ev, { ...baseCtx, timePeriod: 'late_night' }).allowed, false);
+
+  // SKIP does not consume cooldown
+  const afterSkip = recordCommentResult({}, ev, { now, skipped: true });
+  assert.equal(shouldComment(ev, { ...baseCtx, now: now + 1000, budgetState: afterSkip }).allowed, true);
+
+  // Actual comment consumes cooldown & 10m budget
+  const afterSend = recordCommentResult({}, ev, { now, skipped: false });
+  assert.equal(
+    shouldComment(ev, { ...baseCtx, now: now + 60_000, budgetState: afterSend }).reason,
+    'type_cooldown'
+  );
+  // Different event within 10m hits budget_10m
+  const ev2 = { type: 'focus_ended', category: 'coding', durationMin: 36, salience: 0.8 };
+  assert.equal(
+    shouldComment(ev2, { ...baseCtx, now: now + 60_000, budgetState: afterSend }).reason,
+    'budget_10m'
+  );
+  // Novelty decay: after 10m (different type passes, same type after cooldown gets 0.4x)
+  const afterCooldown = now + 61 * 60 * 1000;
+  const repeatRes = shouldComment(ev, { ...baseCtx, now: afterCooldown, budgetState: afterSend });
+  assert.equal(repeatRes.allowed, false);
+  assert.equal(repeatRes.score, 0.28);
+});
+
+test('isWithinQuietHours handles overnight and daytime ranges', () => {
+  const qh = { enabled: true, start: '23:00', end: '08:00' };
+  const late = new Date(2026, 0, 1, 23, 30);
+  const early = new Date(2026, 0, 2, 7, 15);
+  const day = new Date(2026, 0, 2, 14, 0);
+  assert.equal(isWithinQuietHours(qh, late), true);
+  assert.equal(isWithinQuietHours(qh, early), true);
+  assert.equal(isWithinQuietHours(qh, day), false);
+});
+
+test('postProcessActivityReply strips markdown, caps 80 chars, handles SKIP, and rejects leaks', () => {
+  assert.deepEqual(postProcessActivityReply('SKIP'), {
+    skip: true,
+    rejectedReason: 'model_skip',
+    text: '',
+  });
+  const md = postProcessActivityReply('**Nice** focus on `coding`!');
+  assert.equal(md.skip, false);
+  assert.equal(md.text, 'Nice focus on coding!');
+
+  const long = postProcessActivityReply(
+    'You have been coding very steadily for quite a long time now, maybe take a short stretch break soon.'
+  );
+  assert.equal(long.skip, false);
+  assert.ok(long.text.length <= 80);
+
+  assert.equal(postProcessActivityReply('Check alice@example.com now').rejectedReason, 'email_leak');
+  assert.equal(postProcessActivityReply('Visit https://foo.com/bar').rejectedReason, 'url_leak');
+  assert.equal(
+    postProcessActivityReply('Still watching YouTube?', { titleSnippet: 'youtube' }).rejectedReason,
+    'title_leak'
+  );
+});
+
+test('sampler regression: does not poll psHost when shouldSkip returns true', async () => {
+  let hostCalls = 0;
+  const fakeHost = {
+    sample: async () => {
+      hostCalls += 1;
+      return { ts: Date.now(), app: 'code', title: 'x', idleSec: 0, fullscreen: false, meeting: false, confidence: 'high' };
+    },
+  };
+  const sampler = createActivitySampler({
+    psHost: fakeHost,
+    shouldSkip: () => true,
+    getPollIntervalMs: () => 25000,
+    onSample: () => {
+      throw new Error('Should not emit sample when skipped');
+    },
+  });
+  const res = await sampler.sampleOnce();
+  assert.equal(res, null);
+  assert.equal(hostCalls, 0);
+});
+
+test('v8 -> v9 migration preserves all v8 fields and defaults activityAwareness.enabled to false', () => {
+  const v8 = {
+    version: 8,
+    window: { x: 100, y: 200 },
+    settings: { muted: true, timeAwareness: true },
+    firstRunAt: 1700000000000,
+    activeChatPetId: 'pet-1',
+    pets: [{ id: 'pet-1', name: 'Bolt', stats: { energy: 80, hunger: 30, mood: 75 } }],
+    retiredPets: [],
+  };
+  const v9 = migrateStateV8ToV9(v8);
+  assert.equal(v9.version, 9);
+  assert.deepEqual(v9.window, v8.window);
+  assert.deepEqual(v9.settings, v8.settings);
+  assert.deepEqual(v9.pets, v8.pets);
+  assert.equal(v9.activityAwareness.enabled, false);
+  assert.deepEqual(v9.activityAwareness, createDefaultActivityAwareness());
+});
+
+test('validateActivitySettingsPatch rejects unknown keys and bad types', () => {
+  assert.equal(validateActivitySettingsPatch({ enabled: true }).ok, true);
+  assert.equal(validateActivitySettingsPatch({ verbosity: 'rare' }).ok, true);
+  assert.equal(validateActivitySettingsPatch({ unknownField: 123 }).ok, false);
+  assert.equal(validateActivitySettingsPatch({ enabled: 'yes' }).ok, false);
+  assert.equal(validateActivitySettingsPatch({ verbosity: 'loud' }).ok, false);
+  assert.equal(validateActivitySettingsPatch({ quietHours: { start: '99:99' } }).ok, false);
+});
+
+test('simulated 45-min coding session produces exactly one long_focus comment', () => {
+  const analyzer = createActivityAnalyzer();
+  const base = 1_700_000_000_000;
+  let budget = {};
+  let allowedCount = 0;
+
+  for (let m = 0; m <= 45; m += 5) {
+    const ts = base + m * 60_000;
+    const events = analyzer.processSample({
+      ts,
+      app: 'code',
+      title: 'secret-project - a@b.com - VS Code',
+      idleSec: 0,
+    });
+    for (const ev of events) {
+      const dec = shouldComment(ev, {
+        now: ts,
+        enabled: true,
+        verbosity: 'normal',
+        timePeriod: 'afternoon',
+        currentApp: 'code',
+        budgetState: budget,
+      });
+      if (dec.allowed) {
+        allowedCount += 1;
+        budget = recordCommentResult(budget, ev, { now: ts, skipped: false });
+      }
+      assert.ok(!JSON.stringify(ev).includes('a@b.com'));
+      assert.ok(!JSON.stringify(ev).includes('secret-project'));
+    }
+  }
+  assert.equal(allowedCount, 1);
+});
+
+test('redactSecretsDeep redacts API keys and tokens in exported state', () => {
+  const redacted = redactSecretsDeep({
+    geminiApiKey: 'AIzaSyDummySecretKey1234567890123',
+    nested: { apiToken: 'tok_abc', safeName: 'Bolt' },
+  });
+  assert.equal(redacted.geminiApiKey, '[REDACTED]');
+  assert.equal(redacted.nested.apiToken, '[REDACTED]');
+  assert.equal(redacted.nested.safeName, 'Bolt');
+});

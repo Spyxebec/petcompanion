@@ -1,0 +1,45 @@
+{
+  "name": "desktop-pet",
+  "version": "0.1.0",
+  "description": "Minimal Electron desktop pet",
+  "main": "main.js",
+  "scripts": {
+    "start": "node start.js",
+    "pack": "electron-builder --dir",
+    "dist": "electron-builder",
+    "dist:win": "electron-builder --win"
+  },
+  "devDependencies": {
+    "electron": "^33.4.11",
+    "electron-builder": "^26.18.0"
+  },
+  "build": {
+    "appId": "com.desktoppet.bolt",
+    "productName": "Bolt",
+    "directories": {
+      "output": "dist"
+    },
+    "files": [
+      "main.js",
+      "preload.js",
+      "renderer.js",
+      "audio.js",
+      "index.html",
+      "assets/**/*"
+    ],
+    "asar": true,
+    "win": {
+      "icon": "assets/tray.ico",
+      "target": [
+        "nsis",
+        "portable"
+      ]
+    },
+    "nsis": {
+      "oneClick": false,
+      "allowToChangeInstallationDirectory": true,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true
+    }
+  }
+}

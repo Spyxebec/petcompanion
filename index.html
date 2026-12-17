@@ -1,0 +1,857 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta
+    http-equiv="Content-Security-Policy"
+    content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'"
+  >
+  <title>Desktop Pet</title>
+  <style>
+    * {
+      box-sizing: border-box;
+    }
+
+    html,
+    body,
+    canvas {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      background: transparent;
+      overflow: hidden;
+      display: block;
+    }
+
+    body {
+      position: relative;
+      cursor: default;
+      font-family: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+    }
+
+    body.pet-hover {
+      cursor: pointer;
+    }
+
+    body.pet-grabbing {
+      cursor: grabbing !important;
+    }
+
+    .chat-bubble {
+      position: absolute;
+      width: 300px;
+      max-width: calc(100vw - 16px);
+      max-height: 220px;
+      display: none;
+      flex-direction: column;
+      background: #0f172a;
+      color: #e2e8f0;
+      border: 3px solid #2aa;
+      border-radius: 6px;
+      box-shadow: 0 8px 24px rgba(0, 0, 0, 0.55), 0 0 12px rgba(34, 170, 170, 0.25);
+      z-index: 10;
+      cursor: default;
+      user-select: text;
+    }
+
+    .chat-bubble.open {
+      display: flex;
+    }
+
+    .chat-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      padding: 6px 8px;
+      background: #1e293b;
+      border-bottom: 2px solid #334155;
+      font-size: 12px;
+      font-weight: 700;
+      letter-spacing: 0.05em;
+      color: #6ff;
+      flex-shrink: 0;
+    }
+
+    .chat-header-left {
+      display: flex;
+      align-items: center;
+      gap: 5px;
+      min-width: 0;
+      overflow: hidden;
+      white-space: nowrap;
+    }
+
+    .chat-state-label {
+      font-size: 10px;
+      font-weight: 400;
+      color: #94a3b8;
+      letter-spacing: 0;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .chat-swap-btn {
+      display: none;
+      align-items: center;
+      justify-content: center;
+      flex-shrink: 0;
+      background: #0f172a;
+      color: #6ff;
+      border: 1px solid #2aa;
+      border-radius: 3px;
+      padding: 1px 5px;
+      font-family: inherit;
+      font-size: 10px;
+      line-height: 1.2;
+      cursor: pointer;
+    }
+
+    .chat-swap-btn.visible {
+      display: inline-flex;
+    }
+
+    .chat-swap-btn:hover {
+      background: #164e63;
+      border-color: #6ff;
+    }
+
+    .chat-stats {
+      display: flex;
+      align-items: center;
+      gap: 4px;
+      margin-left: auto;
+      flex-shrink: 0;
+    }
+
+    .stat-pill {
+      display: flex;
+      align-items: center;
+      gap: 2px;
+      font-size: 9px;
+      font-weight: 400;
+      color: #94a3b8;
+    }
+
+    .stat-bar {
+      width: 18px;
+      height: 5px;
+      background: #090d16;
+      border: 1px solid #334155;
+      border-radius: 1px;
+      overflow: hidden;
+    }
+
+    .stat-fill {
+      height: 100%;
+      width: 50%;
+      transition: width 0.25s ease;
+    }
+
+    .stat-fill.energy { background: #22d3ee; }
+    .stat-fill.hunger { background: #f59e0b; }
+    .stat-fill.mood { background: #34d399; }
+
+    .chat-close {
+      flex-shrink: 0;
+      background: #0f172a;
+      color: #94a3b8;
+      border: 2px solid #334155;
+      border-radius: 3px;
+      width: 22px;
+      height: 22px;
+      padding: 0;
+      font-family: inherit;
+      font-size: 14px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .chat-close:hover {
+      color: #6ff;
+      border-color: #2aa;
+    }
+
+    .chat-messages {
+      flex: 1 1 auto;
+      min-height: 64px;
+      max-height: 112px;
+      overflow-y: auto;
+      padding: 8px 10px;
+      display: flex;
+      flex-direction: column;
+      gap: 6px;
+      background: #0f172a;
+    }
+
+    .chat-messages::-webkit-scrollbar {
+      width: 6px;
+    }
+
+    .chat-messages::-webkit-scrollbar-track {
+      background: #0f172a;
+    }
+
+    .chat-messages::-webkit-scrollbar-thumb {
+      background: #334155;
+      border-radius: 2px;
+    }
+
+    .chat-msg {
+      max-width: 85%;
+      padding: 6px 9px;
+      font-size: 12px;
+      line-height: 1.45;
+      border: 2px solid;
+      border-radius: 4px;
+      word-break: break-word;
+      white-space: pre-wrap;
+    }
+
+    .chat-msg.pet {
+      align-self: flex-start;
+      background: #1e293b;
+      border-color: #334155;
+      color: #cffafe;
+    }
+
+    .chat-msg.user {
+      align-self: flex-end;
+      background: #134e4a;
+      border-color: #2aa;
+      color: #f0fdfa;
+    }
+
+    .chat-typing {
+      display: none;
+      align-self: flex-start;
+      padding: 4px 10px 6px;
+      font-size: 12px;
+      color: #6ff;
+      background: #0f172a;
+    }
+
+    .chat-typing.active {
+      display: block;
+    }
+
+    .chat-typing-dots::after {
+      content: '...';
+      display: inline-block;
+      width: 3ch;
+      overflow: hidden;
+      vertical-align: bottom;
+      animation: typing-dots 0.9s steps(4, end) infinite;
+    }
+
+    @keyframes typing-dots {
+      0% { width: 0ch; }
+      100% { width: 3ch; }
+    }
+
+    .chat-form {
+      display: flex;
+      gap: 6px;
+      padding: 8px;
+      background: #1e293b;
+      border-top: 2px solid #334155;
+    }
+
+    .chat-input {
+      flex: 1;
+      min-width: 0;
+      padding: 6px 8px;
+      background: #090d16;
+      color: #e2e8f0;
+      border: 2px solid #334155;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .chat-input:focus {
+      border-color: #2aa;
+    }
+
+    .chat-send {
+      padding: 6px 10px;
+      background: #2aa;
+      color: #090d16;
+      border: 2px solid #6ff;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .chat-send:hover {
+      background: #6ff;
+    }
+
+    .chat-send.stop {
+      background: #7f1d1d;
+      color: #fecaca;
+      border-color: #f87171;
+    }
+
+    .chat-send.stop:hover {
+      background: #991b1b;
+    }
+
+    .chat-send:disabled {
+      opacity: 0.55;
+      cursor: default;
+    }
+
+    .chat-tail {
+      position: absolute;
+      bottom: -11px;
+      width: 0;
+      height: 0;
+      margin-left: -9px;
+      border-left: 9px solid transparent;
+      border-right: 9px solid transparent;
+      border-top: 11px solid #2aa;
+      pointer-events: none;
+    }
+
+    .chat-tail::after {
+      content: '';
+      position: absolute;
+      left: -6px;
+      top: -12px;
+      width: 0;
+      height: 0;
+      border-left: 6px solid transparent;
+      border-right: 6px solid transparent;
+      border-top: 8px solid #1e293b;
+    }
+
+    .chat-bubble.below .chat-tail {
+      bottom: auto;
+      top: -11px;
+      border-top: none;
+      border-bottom: 11px solid #2aa;
+    }
+
+    .chat-bubble.below .chat-tail::after {
+      top: 4px;
+      border-top: none;
+      border-bottom: 8px solid #1e293b;
+    }
+
+    .proactive-bubble {
+      position: absolute;
+      max-width: 200px;
+      padding: 7px 22px 7px 9px;
+      display: none;
+      background: rgba(15, 23, 42, 0.94);
+      color: #cffafe;
+      border: 2px solid rgba(42, 170, 170, 0.65);
+      border-radius: 8px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4), 0 0 8px rgba(34, 170, 170, 0.18);
+      font-size: 11px;
+      line-height: 1.35;
+      z-index: 9;
+      cursor: pointer;
+      opacity: 0;
+      transition: opacity 300ms ease;
+      user-select: none;
+    }
+
+    .proactive-bubble.open {
+      display: block;
+    }
+
+    .proactive-bubble.visible {
+      opacity: 1;
+    }
+
+    .activity-bubble {
+      position: fixed;
+      max-width: 210px;
+      padding: 7px 22px 6px 9px;
+      display: none;
+      background: rgba(15, 23, 42, 0.94);
+      color: #e2e8f0;
+      border: 2px solid rgba(100, 116, 139, 0.65);
+      border-radius: 8px;
+      box-shadow: 0 4px 14px rgba(0, 0, 0, 0.4);
+      font-size: 11px;
+      line-height: 1.35;
+      z-index: 9;
+      opacity: 0;
+      transition: opacity 300ms ease;
+      user-select: none;
+    }
+
+    .activity-bubble.open {
+      display: block;
+    }
+
+    .activity-bubble.visible {
+      opacity: 1;
+    }
+
+    .activity-meta {
+      display: flex;
+      align-items: center;
+      gap: 6px;
+      margin-top: 4px;
+      font-size: 9px;
+      color: #94a3b8;
+    }
+
+    .activity-why-btn {
+      padding: 0 4px;
+      background: rgba(51, 65, 85, 0.6);
+      color: #94a3b8;
+      border: 1px solid rgba(100, 116, 139, 0.45);
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 9px;
+      cursor: pointer;
+    }
+
+    .activity-why-btn:hover {
+      color: #e2e8f0;
+    }
+
+    .activity-why-text {
+      display: none;
+      margin-top: 3px;
+      font-size: 9px;
+      color: #94a3b8;
+    }
+
+    .activity-why-text.open {
+      display: block;
+    }
+
+    .proactive-text {
+      display: -webkit-box;
+      -webkit-line-clamp: 2;
+      line-clamp: 2;
+      -webkit-box-orient: vertical;
+      overflow: hidden;
+      word-break: break-word;
+    }
+
+    .proactive-close {
+      position: absolute;
+      top: 3px;
+      right: 4px;
+      width: 16px;
+      height: 16px;
+      padding: 0;
+      background: transparent;
+      color: #94a3b8;
+      border: none;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 12px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .proactive-close:hover {
+      color: #6ff;
+      background: rgba(51, 65, 85, 0.55);
+    }
+
+    .proactive-tail {
+      position: absolute;
+      bottom: -8px;
+      width: 0;
+      height: 0;
+      margin-left: -6px;
+      border-left: 6px solid transparent;
+      border-right: 6px solid transparent;
+      border-top: 8px solid rgba(42, 170, 170, 0.65);
+      pointer-events: none;
+    }
+
+    .proactive-bubble.below .proactive-tail {
+      bottom: auto;
+      top: -8px;
+      border-top: none;
+      border-bottom: 8px solid rgba(42, 170, 170, 0.65);
+    }
+
+    .game-modal {
+      position: absolute;
+      width: 320px;
+      height: 320px;
+      display: none;
+      flex-direction: column;
+      background: #090d16;
+      color: #e2e8f0;
+      border: 2px solid #22d3ee;
+      border-radius: 6px;
+      box-shadow: 0 12px 32px rgba(0, 0, 0, 0.7), 0 0 14px rgba(34, 211, 238, 0.25);
+      z-index: 20;
+      overflow: hidden;
+      user-select: none;
+      cursor: crosshair;
+    }
+
+    .game-modal.open {
+      display: flex;
+    }
+
+    .game-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 6px 10px;
+      background: #1e293b;
+      border-bottom: 2px solid #334155;
+      font-size: 11px;
+      font-weight: 700;
+      color: #6ff;
+      cursor: default;
+    }
+
+    .game-hud {
+      display: flex;
+      align-items: center;
+      gap: 10px;
+      font-weight: 400;
+      color: #cbd5e1;
+    }
+
+    .game-close {
+      background: #0f172a;
+      color: #94a3b8;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      width: 20px;
+      height: 20px;
+      padding: 0;
+      font-family: inherit;
+      font-size: 13px;
+      line-height: 1;
+      cursor: pointer;
+    }
+
+    .game-close:hover {
+      color: #6ff;
+      border-color: #22d3ee;
+    }
+
+    .game-stage {
+      position: relative;
+      flex: 1;
+      width: 100%;
+      height: 100%;
+      background: #090d16;
+    }
+
+    #game-canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+    }
+
+    .game-overlay {
+      position: absolute;
+      inset: 0;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      justify-content: center;
+      gap: 10px;
+      padding: 16px;
+      background: rgba(9, 13, 22, 0.86);
+      text-align: center;
+      cursor: default;
+    }
+
+    .game-overlay.hidden {
+      display: none;
+    }
+
+    .game-title {
+      font-size: 14px;
+      font-weight: 700;
+      color: #6ff;
+      letter-spacing: 0.04em;
+    }
+
+    .game-sub {
+      font-size: 11px;
+      color: #94a3b8;
+      line-height: 1.4;
+    }
+
+    .game-btn {
+      padding: 6px 14px;
+      background: #2aa;
+      color: #090d16;
+      border: 2px solid #6ff;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 12px;
+      font-weight: 700;
+      cursor: pointer;
+    }
+
+    .game-btn:hover {
+      background: #6ff;
+    }
+
+    .adopt-modal {
+      position: fixed;
+      top: 50%;
+      left: 50%;
+      transform: translate(-50%, -50%);
+      width: 280px;
+      padding: 14px;
+      background: rgba(9, 13, 22, 0.96);
+      border: 2px solid #2aa;
+      border-radius: 6px;
+      box-shadow: 0 10px 28px rgba(0, 0, 0, 0.7);
+      font-family: 'Cascadia Mono', 'Consolas', 'Courier New', monospace;
+      color: #e2e8f0;
+      display: none;
+      flex-direction: column;
+      gap: 10px;
+      z-index: 30;
+    }
+
+    .adopt-modal.open {
+      display: flex;
+    }
+
+    .adopt-header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      font-size: 13px;
+      font-weight: 700;
+      color: #6ff;
+    }
+
+    .adopt-field {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      font-size: 11px;
+      color: #94a3b8;
+    }
+
+    .adopt-input {
+      background: #0f172a;
+      color: #e2e8f0;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      padding: 5px 8px;
+      font-family: inherit;
+      font-size: 12px;
+      outline: none;
+    }
+
+    .adopt-input:focus {
+      border-color: #6ff;
+    }
+
+    .adopt-swatches,
+    .adopt-seeds {
+      display: flex;
+      gap: 6px;
+      flex-wrap: wrap;
+    }
+
+    .adopt-swatch {
+      width: 24px;
+      height: 24px;
+      border-radius: 4px;
+      border: 2px solid #334155;
+      cursor: pointer;
+    }
+
+    .adopt-swatch.selected {
+      border-color: #fff;
+      box-shadow: 0 0 8px rgba(255, 255, 255, 0.5);
+    }
+
+    .adopt-seed-btn {
+      flex: 1;
+      padding: 5px 6px;
+      background: #1e293b;
+      color: #cbd5e1;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    .adopt-seed-btn.selected {
+      background: #164e63;
+      color: #6ff;
+      border-color: #6ff;
+      font-weight: 700;
+    }
+
+    .adopt-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+      margin-top: 2px;
+    }
+
+    .adopt-cancel {
+      padding: 5px 10px;
+      background: transparent;
+      color: #94a3b8;
+      border: 1px solid #334155;
+      border-radius: 3px;
+      font-family: inherit;
+      font-size: 11px;
+      cursor: pointer;
+    }
+
+    #debug-overlay {
+      position: fixed;
+      top: 8px;
+      left: 8px;
+      z-index: 9999;
+      display: none;
+      max-width: 310px;
+      padding: 8px 10px;
+      background: rgba(10, 15, 24, 0.9);
+      border: 1px solid rgba(102, 255, 255, 0.45);
+      border-radius: 4px;
+      color: #cbd5e1;
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      font-size: 10px;
+      line-height: 1.45;
+      pointer-events: none;
+      white-space: pre-wrap;
+    }
+
+    #debug-overlay.open {
+      display: block;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="pet-canvas"></canvas>
+
+  <div id="chat-bubble" class="chat-bubble" role="dialog" aria-label="Chat with Bolt">
+    <div class="chat-header">
+      <div class="chat-header-left">
+        <span id="chat-title">Talking to: Bolt</span>
+        <button id="chat-swap-btn" class="chat-swap-btn" type="button" title="Switch companion" aria-label="Switch companion">⇄</button>
+        <span id="chat-state-label" class="chat-state-label">content</span>
+        <input id="volume-slider" type="range" min="0" max="100" value="80" title="Volume" aria-label="Volume" style="width:48px;height:12px;accent-color:#6ff;cursor:pointer;margin-left:4px;">
+      </div>
+      <div class="chat-stats" title="Energy / Hunger / Mood">
+        <span class="stat-pill">E<span class="stat-bar"><span id="stat-energy" class="stat-fill energy"></span></span></span>
+        <span class="stat-pill">H<span class="stat-bar"><span id="stat-hunger" class="stat-fill hunger"></span></span></span>
+        <span class="stat-pill">M<span class="stat-bar"><span id="stat-mood" class="stat-fill mood"></span></span></span>
+      </div>
+      <button id="chat-close" class="chat-close" type="button" aria-label="Close chat">×</button>
+    </div>
+    <div id="chat-messages" class="chat-messages"></div>
+    <div id="chat-typing" class="chat-typing">
+      <span class="chat-typing-dots">thinking</span>
+    </div>
+    <form id="chat-form" class="chat-form">
+      <input
+        id="chat-input"
+        class="chat-input"
+        type="text"
+        placeholder="Say something..."
+        autocomplete="off"
+        maxlength="240"
+      >
+      <button id="chat-send" class="chat-send" type="submit">Send</button>
+    </form>
+    <div id="chat-tail" class="chat-tail"></div>
+  </div>
+
+  <div id="proactive-bubble" class="proactive-bubble" role="status" aria-live="polite">
+    <div id="proactive-text" class="proactive-text"></div>
+    <button id="proactive-close" class="proactive-close" type="button" aria-label="Dismiss thought">×</button>
+    <div id="proactive-tail" class="proactive-tail"></div>
+  </div>
+
+  <div id="banter-bubble" class="proactive-bubble" role="status" aria-live="polite">
+    <div id="banter-text" class="proactive-text"></div>
+    <div id="banter-tail" class="proactive-tail"></div>
+  </div>
+
+  <div id="activity-bubble" class="activity-bubble" role="status" aria-live="polite">
+    <button id="activity-close" class="proactive-close" type="button" title="Mute this category until tomorrow" aria-label="Mute category">×</button>
+    <div id="activity-text" class="proactive-text"></div>
+    <div class="activity-meta">
+      <button id="activity-why-btn" class="activity-why-btn" type="button">why?</button>
+    </div>
+    <div id="activity-why-text" class="activity-why-text"></div>
+    <div id="activity-tail" class="proactive-tail"></div>
+  </div>
+
+  <div id="game-modal" class="game-modal" role="dialog" aria-label="Catch the spark mini-game">
+    <div class="game-header">
+      <span>Catch the spark</span>
+      <div class="game-hud">
+        <span id="game-score">Score: 0</span>
+        <span id="game-lives">Lives: 3</span>
+      </div>
+      <button id="game-close" class="game-close" type="button" aria-label="Close game">×</button>
+    </div>
+    <div class="game-stage">
+      <canvas id="game-canvas" width="316" height="284"></canvas>
+      <div id="game-overlay" class="game-overlay">
+        <div id="game-overlay-title" class="game-title">Catch the spark</div>
+        <div id="game-overlay-sub" class="game-sub">Best: 0</div>
+        <button id="game-start-btn" class="game-btn" type="button">Start</button>
+      </div>
+    </div>
+  </div>
+
+  <div id="adopt-modal" class="adopt-modal" role="dialog" aria-label="Adopt another robot">
+    <div class="adopt-header">
+      <span>Adopt another robot</span>
+      <button id="adopt-close" class="game-close" type="button" aria-label="Close adopt modal">×</button>
+    </div>
+    <form id="adopt-form" style="display:flex;flex-direction:column;gap:10px;">
+      <label class="adopt-field">
+        <span>Name</span>
+        <input id="adopt-name-input" class="adopt-input" type="text" value="Rivet" maxlength="20" autocomplete="off">
+      </label>
+      <div class="adopt-field">
+        <span>Accent color</span>
+        <div id="adopt-swatches" class="adopt-swatches">
+          <button type="button" class="adopt-swatch selected" data-hue="32" style="background:hsl(32, 85%, 56%)" aria-label="Amber"></button>
+          <button type="button" class="adopt-swatch" data-hue="145" style="background:hsl(145, 75%, 50%)" aria-label="Emerald"></button>
+          <button type="button" class="adopt-swatch" data-hue="265" style="background:hsl(265, 80%, 66%)" aria-label="Violet"></button>
+          <button type="button" class="adopt-swatch" data-hue="338" style="background:hsl(338, 82%, 62%)" aria-label="Rose"></button>
+        </div>
+      </div>
+      <div class="adopt-field">
+        <span>Starting personality</span>
+        <div id="adopt-seeds" class="adopt-seeds">
+          <button type="button" class="adopt-seed-btn selected" data-seed="curious">Curious</button>
+          <button type="button" class="adopt-seed-btn" data-seed="grumpy">Grumpy</button>
+          <button type="button" class="adopt-seed-btn" data-seed="chill">Chill</button>
+        </div>
+      </div>
+      <div class="adopt-actions">
+        <button id="adopt-cancel-btn" class="adopt-cancel" type="button">Cancel</button>
+        <button id="adopt-confirm-btn" class="game-btn" type="submit">Adopt</button>
+      </div>
+    </form>
+  </div>
+
+  <div id="debug-overlay" aria-live="off"></div>
+
+  <script src="audio.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
