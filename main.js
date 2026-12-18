@@ -256,12 +256,28 @@ const PERIOD_ORDER = ['morning', 'midday', 'afternoon', 'evening', 'night', 'lat
 
 const LLM_CONFIG = {
   ollamaHost: process.env.OLLAMA_HOST || 'http://localhost:11434',
-  ollamaModel: process.env.OLLAMA_MODEL || 'llama3.2:1b',
+  ollamaModel: process.env.OLLAMA_MODEL || 'qwen2.5-coder:7b',
+  numCtx: 8192,
   geminiApiKey: process.env.GEMINI_API_KEY || '',
   geminiModel: process.env.GEMINI_MODEL || 'gemini-2.5-flash',
   geminiFallback: true,
   maxHistoryExchanges: 6,
 };
+
+const OLLAMA_MODE_TEMPERATURES = {
+  chat: 0.75,
+  duck: 0.75,
+  explain: 0.35,
+  promptReview: 0.35,
+  journal: 0.35,
+};
+
+function getTemperatureForMode(mode) {
+  if (typeof mode !== 'string' || !mode) return undefined;
+  return Object.prototype.hasOwnProperty.call(OLLAMA_MODE_TEMPERATURES, mode)
+    ? OLLAMA_MODE_TEMPERATURES[mode]
+    : 0.5;
+}
 
 // Single clearly marked personality prompt so voice can be rewritten in one place
 const PET_PERSONALITY =
@@ -646,6 +662,8 @@ function createDefaultState(now = Date.now()) {
       awarenessEnabled: true,
       reducedMotion: false,
       llm: {
+        model: LLM_CONFIG.ollamaModel,
+        numCtx: LLM_CONFIG.numCtx,
         firstTokenTimeoutMs: 10000,
         totalTimeoutMs: 90000,
         circuitBreakerThreshold: 3,
@@ -790,6 +808,14 @@ function sanitizeState(raw, now = Date.now()) {
           ? settings.reducedMotion
           : defaults.settings.reducedMotion,
       llm: {
+        model:
+          typeof settings.llm?.model === 'string' && settings.llm.model.trim()
+            ? settings.llm.model.trim()
+            : defaults.settings.llm.model,
+        numCtx:
+          Number.isFinite(settings.llm?.numCtx) && settings.llm.numCtx >= 512
+            ? Math.round(settings.llm.numCtx)
+            : defaults.settings.llm.numCtx,
         firstTokenTimeoutMs:
           Number.isFinite(settings.llm?.firstTokenTimeoutMs) && settings.llm.firstTokenTimeoutMs >= 1000
             ? settings.llm.firstTokenTimeoutMs
@@ -1222,6 +1248,12 @@ function mergeStateDiff(diff) {
         ? {
             llm: {
               ...persistedState.settings.llm,
+              ...(typeof s.llm.model === 'string' && s.llm.model.trim()
+                ? { model: s.llm.model.trim() }
+                : {}),
+              ...(Number.isFinite(s.llm.numCtx) && s.llm.numCtx >= 512
+                ? { numCtx: Math.round(s.llm.numCtx) }
+                : {}),
               ...(Number.isFinite(s.llm.firstTokenTimeoutMs) && s.llm.firstTokenTimeoutMs >= 1000
                 ? { firstTokenTimeoutMs: s.llm.firstTokenTimeoutMs }
                 : {}),
@@ -3434,7 +3466,14 @@ async function ensureOllamaReachable(baseUrl, signal) {
 
 function getEffectiveLlmSettings() {
   const cfg = persistedState?.settings?.llm || {};
+  const envModel = process.env.OLLAMA_MODEL ? process.env.OLLAMA_MODEL.trim() : '';
+  const stateModel = typeof cfg.model === 'string' && cfg.model.trim() ? cfg.model.trim() : '';
   return {
+    model: envModel || stateModel || LLM_CONFIG.ollamaModel,
+    numCtx:
+      Number.isFinite(cfg.numCtx) && cfg.numCtx >= 512
+        ? Math.round(cfg.numCtx)
+        : LLM_CONFIG.numCtx,
     firstTokenTimeoutMs:
       Number.isFinite(cfg.firstTokenTimeoutMs) && cfg.firstTokenTimeoutMs >= 1000
         ? cfg.firstTokenTimeoutMs
@@ -3484,6 +3523,7 @@ function sleepAbortable(ms, signal) {
 
 async function warmUpOllama() {
   const baseUrl = LLM_CONFIG.ollamaHost.replace(/\/$/, '');
+  const llmCfg = getEffectiveLlmSettings();
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 15000);
   try {
@@ -3492,17 +3532,19 @@ async function warmUpOllama() {
       headers: { 'Content-Type': 'application/json' },
       signal: controller.signal,
       body: JSON.stringify({
-        model: LLM_CONFIG.ollamaModel,
+        model: llmCfg.model,
         messages: [{ role: 'user', content: 'ping' }],
         stream: false,
-        options: { num_predict: 1 },
+        options: { num_predict: 1, num_ctx: llmCfg.numCtx || 8192 },
       }),
     });
     if (res.ok) {
-      console.log(`[LLM] Ollama pre-warm complete (${LLM_CONFIG.ollamaModel})`);
+      console.log(`[LLM] Ollama pre-warm complete (${llmCfg.model}, num_ctx=${llmCfg.numCtx || 8192})`);
+    } else {
+      console.warn(`[LLM] Ollama pre-warm returned HTTP ${res.status}`);
     }
-  } catch {
-    // Non-fatal; Ollama may not be running yet
+  } catch (err) {
+    console.warn(`[LLM] Ollama pre-warm skipped (${err?.message || 'unavailable'})`);
   } finally {
     clearTimeout(timer);
   }
@@ -3514,19 +3556,26 @@ async function streamOllama(
   systemPrompt,
   conversationMessages,
   signal,
-  onFirstToken
+  onFirstToken,
+  requestOptions = {}
 ) {
   const baseUrl = LLM_CONFIG.ollamaHost.replace(/\/$/, '');
   await ensureOllamaReachable(baseUrl, signal);
+  const llmCfg = getEffectiveLlmSettings();
+  const options = {
+    ...(requestOptions && typeof requestOptions === 'object' ? requestOptions : {}),
+    num_ctx: llmCfg.numCtx || 8192,
+  };
 
   const response = await fetch(`${baseUrl}/api/chat`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     signal,
     body: JSON.stringify({
-      model: LLM_CONFIG.ollamaModel,
+      model: llmCfg.model,
       messages: [{ role: 'system', content: systemPrompt }, ...conversationMessages],
       stream: true,
+      options,
     }),
   });
 
@@ -3854,6 +3903,11 @@ async function handleStreamChat(webContents, payload, externalController = null,
       return;
     }
 
+    const ollamaTemp = typeof context?.mode === 'string' && context.mode
+      ? getTemperatureForMode(context.mode)
+      : undefined;
+    const ollamaRequestOptions = ollamaTemp !== undefined ? { temperature: ollamaTemp } : {};
+
     let lastErr = null;
     const maxRetries = 2;
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
@@ -3864,7 +3918,8 @@ async function handleStreamChat(webContents, payload, externalController = null,
           systemPrompt,
           conversationMessages,
           controller.signal,
-          jobMeta?.onFirstToken
+          jobMeta?.onFirstToken,
+          ollamaRequestOptions
         );
         ollamaConsecutiveFailures = 0;
         ollamaCircuitOpenUntil = 0;
@@ -5868,7 +5923,8 @@ if (gotSingleInstanceLock) {
     flushSaveSync();
 
     console.log(`[State] Loaded pet-state.json (${resolvedStatePath}), elapsed=${Math.round(elapsedMs / 1000)}s`);
-    console.log(`LLM provider: ollama (model ${LLM_CONFIG.ollamaModel})`);
+    const startupLlmCfg = getEffectiveLlmSettings();
+    console.log(`LLM provider: ollama (model ${startupLlmCfg.model}, num_ctx ${startupLlmCfg.numCtx})`);
     if (LLM_CONFIG.geminiFallback && LLM_CONFIG.geminiApiKey) {
       console.log(`LLM provider: gemini (fallback ready: ${LLM_CONFIG.geminiModel})`);
     }
