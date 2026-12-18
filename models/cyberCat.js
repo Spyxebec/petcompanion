@@ -133,6 +133,7 @@
       squash: 0,
       squashVel: 0,
       blush: 0,
+      microMotionScale: 1,
       reducedMotion: false,
     };
 
@@ -160,6 +161,7 @@
       walkSpeed: 0,
       squash: 0,
       blush: 0,
+      microMotionScale: 1,
       reducedMotion: false,
     };
 
@@ -260,6 +262,11 @@
       params.circuitGlow = lerpVal(params.circuitGlow, targets.circuitGlow, medAlpha);
       params.trimFlash = lerpVal(params.trimFlash, targets.trimFlash, fastAlpha);
       params.blush = lerpVal(params.blush, targets.blush, medAlpha);
+      params.microMotionScale = lerpVal(
+        params.microMotionScale,
+        reduced ? 0 : (Number.isFinite(targets.microMotionScale) ? targets.microMotionScale : 1),
+        medAlpha
+      );
 
       // Underdamped spring on squash so react/petted/land squash slightly overshoots and settles
       const squashTarget = reduced ? 0 : targets.squash;
@@ -974,7 +981,8 @@
         Math.abs(params.tilt - (params.reducedMotion ? 0 : targets.tilt)) > 0.01 ||
         Math.abs(params.bodyScaleY - targets.bodyScaleY) > 0.01 ||
         Math.abs(params.mouthOpen - targets.mouthOpen) > 0.03 ||
-        Math.abs(params.blush - targets.blush) > 0.03
+        Math.abs(params.blush - targets.blush) > 0.03 ||
+        Math.abs(params.microMotionScale - (params.reducedMotion ? 0 : (targets.microMotionScale ?? 1))) > 0.03
       );
     }
 

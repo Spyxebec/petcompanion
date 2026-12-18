@@ -105,11 +105,53 @@ const {
   postProcessActivityReply,
 } = require('./activity/gate');
 const { createActivitySampler } = require('./activity/sampler');
+const { createSessionTracker } = require('./coding/sessionTracker');
+const { detectStuck } = require('./coding/stuckDetector');
+const { buildDuckPrompt, buildExplainPrompt, buildJournalPrompt } = require('./coding/prompts');
+const {
+  buildPromptReviewPrompt,
+  buildPromptRewritePrompt,
+  parsePromptCoachCommand,
+  formatCompareBlocks,
+  addPrompt,
+  removePrompt,
+  searchPrompts,
+} = require('./coding/promptCoach');
+const {
+  formatLocalDate,
+  aggregateDailyJournal,
+  formatDerivedJournalFallback,
+} = require('./coding/journal');
+const {
+  createDefaultCodingSettings,
+  sanitizeCodingSettings,
+  sanitizePromptLibrary,
+  validateCodingSettingsPatch,
+  applyCodingSettingsPatch,
+  validatePromptCoachSettingsPatch,
+} = require('./coding/state-v10');
+const { syncCodingShortcuts } = require('./coding/hotkeys');
+const {
+  DEFAULT_MANUAL_STOP_SUPPRESS_MS,
+  evaluateFocusSuppression,
+  evaluateBreakDueDecision,
+  shouldAutoStartFocus,
+} = require('./coding/focusSuppress');
+const {
+  isPrivateCodingMode,
+  isBufferedCodingMode,
+  isCloudGatedMode,
+  buildSafeLlmLogPayload,
+  evaluateCloudGateDecision,
+  postProcessCodingReply,
+  getBackupFilenameForVersion,
+} = require('./coding/cloudGate');
 const {
   app,
   BrowserWindow,
   Menu,
   Tray,
+  clipboard,
   dialog,
   globalShortcut,
   ipcMain,
@@ -147,7 +189,7 @@ if (!gotSingleInstanceLock) {
   app.quit();
 }
 
-const STATE_VERSION = 9;
+const STATE_VERSION = 10;
 const WINDOW_SIZE = 520;
 const PET_SIZE = 88;
 const SAVE_DEBOUNCE_MS = 5000;
@@ -609,12 +651,14 @@ function createDefaultState(now = Date.now()) {
         circuitBreakerThreshold: 3,
         circuitBreakerProbeMs: 300000,
       },
+      coding: createDefaultCodingSettings(),
     },
     firstRunAt: now,
     activeChatPetId: firstPet.id,
     globalProactive: createDefaultGlobalProactive(),
     banter: createDefaultGlobalProactive(),
     activityAwareness: createDefaultActivityAwareness(),
+    promptLibrary: [],
     pets: [firstPet],
     retiredPets: [],
   };
@@ -763,6 +807,7 @@ function sanitizeState(raw, now = Date.now()) {
             ? settings.llm.circuitBreakerProbeMs
             : defaults.settings.llm.circuitBreakerProbeMs,
       },
+      coding: sanitizeCodingSettings(settings.coding),
     },
     firstRunAt,
     activeChatPetId,
@@ -775,6 +820,7 @@ function sanitizeState(raw, now = Date.now()) {
     ),
     banter: normalizeGlobalProactive(raw.banter, now),
     activityAwareness: sanitizeActivityAwareness(raw.activityAwareness),
+    promptLibrary: sanitizePromptLibrary(raw.promptLibrary),
     pets,
     retiredPets,
   };
@@ -1041,22 +1087,7 @@ function loadPetState() {
     const prevVersion = parsed && typeof parsed.version === 'number' ? parsed.version : 1;
 
     if (!parsed || prevVersion < STATE_VERSION) {
-      const backupFileName =
-        prevVersion === 8
-          ? 'pet-state.v8.backup.json'
-          : prevVersion === 7
-            ? 'pet-state.v7.backup.json'
-          : prevVersion === 6
-            ? 'pet-state.v6.backup.json'
-            : prevVersion === 5
-              ? 'pet-state.v5.backup.json'
-              : prevVersion === 4
-                ? 'pet-state.v4.backup.json'
-                : prevVersion === 3
-                  ? 'pet-state.v3.backup.json'
-                  : prevVersion === 2
-                    ? 'pet-state.v2.backup.json'
-                    : 'pet-state.backup.json';
+      const backupFileName = getBackupFilenameForVersion(prevVersion);
       const backupPath = path.join(path.dirname(statePath), backupFileName);
       try {
         fs.writeFileSync(backupPath, raw, 'utf8');
@@ -1837,6 +1868,372 @@ let activitySampler = null;
 let lastActivitySample = null;
 let activityCommentInFlight = false;
 
+// --- Coding helper runtime state (in-memory only unless explicitly saved) ---
+let codingRegisteredShortcuts = [];
+let codingHotkeyStatuses = {};
+let codingSessionTracker = null;
+let lastCodingForegroundDecision = 'none (coding disabled)';
+let lastJournalReadyDate = null;
+let pendingExplainSnippet = null;
+let pendingExplainCloudSnippet = null;
+let pendingPromptReviewClipboard = null;
+
+const activePromptReviewSession = {
+  originalPreview200: '',
+  originalText: '',
+  lastImprovedText: '',
+  needsClarification: false,
+};
+
+const focusRuntime = {
+  active: false,
+  startedAt: null,
+  workMinutes: 50,
+  breakMinutes: 10,
+  breakFiredThisBlock: false,
+  firstBreakDueDeferAt: null,
+  manualStopSessionId: null,
+  manualStopSuppressUntil: 0,
+  breaksTakenToday: 0,
+  codingActive: false,
+  codingSessionId: 0,
+  codingSessionMin: 0,
+  continuousCodingStartedAt: null,
+  currentDayDate: null,
+  promptReviewsToday: 0,
+  duckAhaToday: 0,
+};
+
+const duckRuntime = {
+  active: false,
+  lastDuckAt: null,
+  lastStuckAt: null,
+};
+
+function clearPromptReviewSessionMemory() {
+  pendingPromptReviewClipboard = null;
+  activePromptReviewSession.originalPreview200 = '';
+  activePromptReviewSession.originalText = '';
+  activePromptReviewSession.lastImprovedText = '';
+  activePromptReviewSession.needsClarification = false;
+}
+
+function clearExplainBuffers() {
+  pendingExplainSnippet = null;
+  pendingExplainCloudSnippet = null;
+}
+
+function getCodingSettings() {
+  return sanitizeCodingSettings(persistedState?.settings?.coding);
+}
+
+function isFocusProactiveMuted(codingCfg = persistedState?.settings?.coding) {
+  return Boolean(
+    codingCfg?.enabled === true &&
+    codingCfg?.focus?.enabled === true &&
+    codingCfg?.focus?.muteProactive !== false &&
+    focusRuntime.active
+  );
+}
+
+function getPublicFocusState(now = Date.now()) {
+  const codingCfg = getCodingSettings();
+  return {
+    active: Boolean(focusRuntime.active && codingCfg.enabled && codingCfg.focus.enabled),
+    startedAt: focusRuntime.active ? focusRuntime.startedAt : null,
+    workMinutes: focusRuntime.workMinutes,
+    breakMinutes: focusRuntime.breakMinutes,
+    elapsedMs: focusRuntime.active && focusRuntime.startedAt ? Math.max(0, now - focusRuntime.startedAt) : 0,
+    codingActive: focusRuntime.codingActive,
+    codingSessionMin: focusRuntime.codingSessionMin,
+    breaksTakenToday: focusRuntime.breaksTakenToday,
+    breakFiredThisBlock: focusRuntime.breakFiredThisBlock,
+  };
+}
+
+function emitFocusState(now = Date.now()) {
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('coding:focus-state', getPublicFocusState(now));
+  }
+}
+
+function resetDailyCountersIfNeeded(todayDate) {
+  if (focusRuntime.currentDayDate && focusRuntime.currentDayDate !== todayDate) {
+    focusRuntime.breaksTakenToday = 0;
+    focusRuntime.promptReviewsToday = 0;
+    focusRuntime.duckAhaToday = 0;
+    lastJournalReadyDate = null;
+  }
+  focusRuntime.currentDayDate = todayDate;
+}
+
+function getActivePetMoodLabel() {
+  const pet = getActivePet();
+  const mood = pet?.stats?.mood;
+  if (!Number.isFinite(mood)) return 'steady';
+  if (mood >= 75) return 'bright';
+  if (mood >= 45) return 'steady';
+  return 'quiet';
+}
+
+function upsertTodayJournalDerived(trackerSnap = null, summaryText = null, now = Date.now()) {
+  if (!persistedState || persistedState.settings?.coding?.enabled !== true) return null;
+  const codingCfg = getCodingSettings();
+  if (!codingCfg.journal?.enabled) return null;
+
+  const today = formatLocalDate(now);
+  resetDailyCountersIfNeeded(today);
+
+  const snap = trackerSnap || codingSessionTracker?.getState(now) || null;
+  const dayInput = {
+    date: today,
+    minutesByCategory: snap?.minutesByCategory || { coding: 0, browser: 0, comms: 0, docs: 0, media: 0, other: 0 },
+    sessions: snap?.sessionsToday || 0,
+    breaksTaken: focusRuntime.breaksTakenToday + (snap?.breakMinutes > 0 ? 1 : 0),
+    petMood: getActivePetMoodLabel(),
+    promptReviews: focusRuntime.promptReviewsToday,
+    duckAhaCount: focusRuntime.duckAhaToday,
+    ...(typeof summaryText === 'string' && summaryText.trim() ? { summaryText: summaryText.trim() } : {}),
+  };
+
+  const { entries, entry } = aggregateDailyJournal(
+    codingCfg.journalEntries,
+    dayInput,
+    codingCfg.journal.keepDays
+  );
+  persistedState.settings.coding.journalEntries = entries;
+  scheduleSave();
+  return entry;
+}
+
+function startFocusSession(cfgOverride = {}, { autoStarted = false } = {}, now = Date.now()) {
+  const codingCfg = getCodingSettings();
+  if (!codingCfg.enabled || !codingCfg.focus.enabled) {
+    return { ok: false, error: 'Focus sessions are disabled in Coding helper settings.' };
+  }
+  const rawWork = Number(cfgOverride?.workMinutes);
+  const rawBreak = Number(cfgOverride?.breakMinutes);
+  const workMinutes = Number.isFinite(rawWork)
+    ? Math.max(5, Math.min(180, Math.round(rawWork)))
+    : codingCfg.focus.workMinutes;
+  const breakMinutes = Number.isFinite(rawBreak)
+    ? Math.max(1, Math.min(60, Math.round(rawBreak)))
+    : codingCfg.focus.breakMinutes;
+
+  focusRuntime.active = true;
+  focusRuntime.startedAt = now;
+  focusRuntime.workMinutes = workMinutes;
+  focusRuntime.breakMinutes = breakMinutes;
+  focusRuntime.breakFiredThisBlock = false;
+  focusRuntime.firstBreakDueDeferAt = null;
+  lastCodingForegroundDecision = autoStarted ? `focus auto-started (${workMinutes}m)` : `focus started (${workMinutes}m)`;
+  emitFocusState(now);
+  return { ok: true, state: getPublicFocusState(now) };
+}
+
+function stopFocusSession({ manual = true } = {}, now = Date.now()) {
+  const wasActive = focusRuntime.active;
+  focusRuntime.active = false;
+  focusRuntime.startedAt = null;
+  focusRuntime.breakFiredThisBlock = false;
+  focusRuntime.firstBreakDueDeferAt = null;
+  if (manual && wasActive) {
+    focusRuntime.manualStopSessionId = focusRuntime.codingSessionId;
+    focusRuntime.manualStopSuppressUntil = now + DEFAULT_MANUAL_STOP_SUPPRESS_MS;
+    lastCodingForegroundDecision = 'focus stopped manually (auto-start paused 30m/session)';
+  }
+  emitFocusState(now);
+  return { ok: true, state: getPublicFocusState(now) };
+}
+
+function getOrInitCodingSessionTracker(codingCfg) {
+  if (!codingSessionTracker) {
+    codingSessionTracker = createSessionTracker({ codingApps: codingCfg.codingApps });
+  }
+  return codingSessionTracker;
+}
+
+async function sampleCodingForegroundApp({ awareness, curSystemIdleSec, now }) {
+  const codingCfg = getCodingSettings();
+  if (!codingCfg.enabled) {
+    lastCodingForegroundDecision = 'none (coding disabled)';
+    return null;
+  }
+  const needsFg = Boolean(
+    codingCfg.focus?.enabled ||
+    codingCfg.journal?.enabled ||
+    codingCfg.stuckDetector?.enabled
+  );
+  if (!needsFg) {
+    lastCodingForegroundDecision = 'none (tracking features off)';
+    return null;
+  }
+
+  let fgApp = null;
+  // Correction #6: reuse ScreenAwareness result when enabled & available; avoid extra probe.
+  if (persistedState?.settings?.awarenessEnabled !== false && awareness) {
+    fgApp = awareness.activeApp || null;
+  } else if (process.platform === 'win32') {
+    const winHiddenOrMin =
+      mainWindow &&
+      !mainWindow.isDestroyed() &&
+      (!mainWindow.isVisible() || mainWindow.isMinimized()) &&
+      !hiddenByMeeting;
+    const lowBatterySkip =
+      lastBatteryState.onBattery &&
+      lastBatteryState.batteryPct !== null &&
+      lastBatteryState.batteryPct < 20;
+    if (!winHiddenOrMin && !lowBatterySkip) {
+      try {
+        if (!psHost) {
+          psHost = new PersistentPowerShellHost({
+            onSpawn: () => diagnosticsCollector?.recordProbeRun(),
+          });
+        }
+        const fgSample = await psHost.sample();
+        // Keep ONLY normalized app/exe name; discard window title immediately.
+        fgApp = normalizeAppName(fgSample?.app);
+      } catch (_) {
+        fgApp = null;
+      }
+    }
+  }
+
+  const tracker = getOrInitCodingSessionTracker(codingCfg);
+  const { state: sessState, events } = tracker.pushSample(
+    {
+      ts: now,
+      exe: fgApp || 'unknown',
+      idleSec: curSystemIdleSec,
+    },
+    now
+  );
+
+  if (events.started) {
+    focusRuntime.codingSessionId += 1;
+  }
+  focusRuntime.codingActive = sessState.codingActive;
+  focusRuntime.codingSessionMin = sessState.durationMin;
+
+  if (sessState.codingActive) {
+    if (focusRuntime.continuousCodingStartedAt === null) {
+      focusRuntime.continuousCodingStartedAt = now;
+    }
+  } else {
+    focusRuntime.continuousCodingStartedAt = null;
+  }
+
+  const continuousCodingMin = focusRuntime.continuousCodingStartedAt !== null
+    ? Math.max(0, (now - focusRuntime.continuousCodingStartedAt) / 60_000)
+    : 0;
+
+  const autoStartAllowed = shouldAutoStartFocus({
+    codingEnabled: codingCfg.enabled,
+    focusEnabled: codingCfg.focus.enabled,
+    focusActive: focusRuntime.active,
+    codingActive: sessState.codingActive,
+    continuousCodingMin,
+    autoStartAfterCodingMin: codingCfg.focus.autoStartAfterCodingMin,
+    manualStopSessionId: focusRuntime.manualStopSessionId,
+    currentSessionId: focusRuntime.codingSessionId,
+    manualStopSuppressUntil: focusRuntime.manualStopSuppressUntil,
+    now,
+  });
+
+  if (autoStartAllowed && !currentAwareness.isMeeting && !currentAwareness.isFullscreen) {
+    startFocusSession({}, { autoStarted: true }, now);
+  }
+
+  if (codingCfg.journal?.enabled) {
+    upsertTodayJournalDerived(sessState, null, now);
+  }
+
+  lastCodingForegroundDecision = sessState.codingActive
+    ? `coding active (${sessState.durationMin}m)`
+    : `session ${sessState.status}`;
+  return sessState;
+}
+
+function getPetVoiceSummary(context = {}) {
+  const petName = context?.petName || getActivePet()?.name || 'Cybercat';
+  const cleanTraits = sanitizeTraits(context?.traits || getActivePet()?.traits);
+  const summary = buildPersonalitySummary(cleanTraits, { petName });
+  return summary || `${petName}: warm, attentive, grounded desktop companion.`;
+}
+
+function refreshCodingShortcuts() {
+  const codingCfg = getCodingSettings();
+  const res = syncCodingShortcuts(globalShortcut, codingRegisteredShortcuts, codingCfg, {
+    duck: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      showWindowFromTray({ focus: false });
+      duckRuntime.active = true;
+      duckRuntime.lastDuckAt = Date.now();
+      mainWindow.webContents.send('coding:hotkey', { action: 'duck' });
+    },
+    explain: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const rawText = String(clipboard.readText() || '').trim();
+      if (!rawText) {
+        mainWindow.webContents.send('coding:hotkey', {
+          action: 'explain',
+          empty: true,
+          preview: '',
+        });
+        return;
+      }
+      pendingExplainSnippet = rawText.slice(0, 8000);
+      const preview = pendingExplainSnippet.replace(/\s+/g, ' ').trim().slice(0, 80);
+      showWindowFromTray({ focus: false });
+      mainWindow.webContents.send('coding:hotkey', {
+        action: 'explain',
+        empty: false,
+        preview,
+      });
+    },
+    focus: () => {
+      if (focusRuntime.active) {
+        stopFocusSession({ manual: true });
+      } else {
+        startFocusSession({}, { autoStarted: false });
+      }
+    },
+    journal: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      showWindowFromTray({ focus: false });
+      mainWindow.webContents.send('coding:hotkey', { action: 'journal' });
+    },
+    promptReview: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      const rawText = String(clipboard.readText() || '').trim();
+      if (!rawText) {
+        mainWindow.webContents.send('coding:hotkey', {
+          action: 'promptReview',
+          empty: true,
+          preview: '',
+        });
+        return;
+      }
+      pendingPromptReviewClipboard = rawText.slice(0, 8000);
+      const preview = pendingPromptReviewClipboard.replace(/\s+/g, ' ').trim().slice(0, 80);
+      showWindowFromTray({ focus: false });
+      mainWindow.webContents.send('coding:hotkey', {
+        action: 'promptReview',
+        empty: false,
+        preview,
+      });
+    },
+    promptLibrary: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      showWindowFromTray({ focus: false });
+      mainWindow.webContents.send('coding:hotkey', { action: 'promptLibrary' });
+    },
+  });
+  codingRegisteredShortcuts = res.registered;
+  codingHotkeyStatuses = res.statuses;
+  return res;
+}
+
 function initActivitySampler() {
   if (activitySampler) return activitySampler;
   activitySampler = createActivitySampler({
@@ -1967,6 +2364,10 @@ function buildActivityPrompt(event, snapshot, timePeriod, idleSec) {
 }
 
 function evaluateActivityTick(dndState = {}, now = Date.now()) {
+  if (isFocusProactiveMuted()) {
+    lastActivityDecision = 'skip (focus-active)';
+    return;
+  }
   const cfg = persistedState?.activityAwareness;
   if (!cfg || cfg.enabled !== true || cfg.optInAcknowledgedAt === null) {
     lastActivityDecision = 'none (disabled)';
@@ -2310,6 +2711,20 @@ const ProactiveEngine = {
       };
 
       for (const ev of PROACTIVE_EVENTS) {
+        const focusSup = evaluateFocusSuppression({
+          focusActive: focusRuntime.active,
+          muteProactive: persistedState?.settings?.coding?.enabled === true &&
+            persistedState?.settings?.coding?.focus?.enabled === true &&
+            persistedState?.settings?.coding?.focus?.muteProactive !== false,
+          triggerId: ev.id,
+          kind: 'proactive',
+          petHunger: pet.stats.hunger,
+        });
+        if (focusSup.suppressed) {
+          logProactiveSkip(`proactive[${pet.name}]: ${ev.id} SKIP (${focusSup.reason})`);
+          continue;
+        }
+
         const triggered = ev.canFire(evalCtx, now);
         if (!triggered) {
           logProactiveSkip(`proactive[${pet.name}]: ${ev.id} SKIP (condition not met)`);
@@ -2357,6 +2772,132 @@ const ProactiveEngine = {
     }
 
     prevSystemIdleSec = curSystemIdleSec;
+
+    // Evaluate Coding Helper proactive events (break-due, stuck-prompt, journal-ready).
+    // Note: Prompt Coach is ON-DEMAND ONLY and NEVER has a proactive trigger.
+    const codingCfg = getCodingSettings();
+    const activePetForCoding = getActivePet() || persistedState.pets[0];
+    if (codingCfg.enabled && activePetForCoding) {
+      // 1. focus-break-due (allowed during focus mode; once per work block; defers up to 5 min).
+      if (codingCfg.focus.enabled && focusRuntime.active && !focusRuntime.breakFiredThisBlock) {
+        const elapsedWorkMs = focusRuntime.startedAt ? Math.max(0, now - focusRuntime.startedAt) : 0;
+        const due = elapsedWorkMs >= focusRuntime.workMinutes * 60_000;
+        const isMeetingHigh = Boolean(
+          persistedState?.settings?.awarenessEnabled !== false &&
+          currentAwareness.confidence === 'high' &&
+          currentAwareness.isMeeting
+        );
+        const isFullscreenHigh = Boolean(
+          persistedState?.settings?.awarenessEnabled !== false &&
+          currentAwareness.confidence === 'high' &&
+          currentAwareness.isFullscreen
+        );
+        const blockedForBreak = Boolean(
+          persistedState?.settings?.proactiveEnabled === false ||
+          (proactiveDndUntil !== null && now < proactiveDndUntil) ||
+          isMeetingHigh ||
+          hiddenByMeeting ||
+          isFullscreenHigh ||
+          dndState?.chatOpen ||
+          dndState?.chatInputFocused ||
+          dndState?.isDragging ||
+          dndState?.miniGameOpen
+        );
+        const breakDec = evaluateBreakDueDecision({
+          due,
+          alreadyFiredThisBlock: focusRuntime.breakFiredThisBlock,
+          focusActive: focusRuntime.active,
+          blocked: blockedForBreak,
+          now,
+          firstDueAt: focusRuntime.firstBreakDueDeferAt,
+        });
+        focusRuntime.firstBreakDueDeferAt = breakDec.firstDueAt;
+        if (breakDec.action === 'skip-stale') {
+          focusRuntime.breakFiredThisBlock = true;
+          focusRuntime.firstBreakDueDeferAt = null;
+        } else if (breakDec.action === 'fire') {
+          focusRuntime.breakFiredThisBlock = true;
+          focusRuntime.firstBreakDueDeferAt = null;
+          focusRuntime.breaksTakenToday += 1;
+          upsertTodayJournalDerived(null, null, now);
+          emitFocusState(now);
+          const breakBubbleText = `${focusRuntime.workMinutes} minutes. Eye break — 20-20-20?`;
+          lastProactiveDecision = `fired ${activePetForCoding.name}:focus-break-due`;
+          return {
+            petId: activePetForCoding.id,
+            id: 'focus-break-due',
+            priority: 10,
+            fixedText: breakBubbleText,
+            workMinutes: focusRuntime.workMinutes,
+          };
+        }
+      }
+
+      // 2. stuck-prompt & journal-ready (muted while focusActive)
+      if (!winningCandidate && !isFocusProactiveMuted(codingCfg)) {
+        const activeDnd = getProactiveDndReasons(dndState, curSystemIdleSec, now, activePetForCoding)
+          .filter((r) => !r.startsWith('system idle'));
+        const petAsleepCoding = perPetAsleep
+          ? Boolean(perPetAsleep[activePetForCoding.id]) || hiddenByMeeting
+          : Boolean(dndState?.isAsleep) || hiddenByMeeting;
+
+        if (activeDnd.length === 0 && !petAsleepCoding) {
+          const fakeEv = { id: 'stuck-prompt', cooldownMs: codingCfg.stuckDetector.cooldownMin * 60_000 };
+          if (
+            codingCfg.stuckDetector.enabled &&
+            detectStuck({
+              enabled: true,
+              codingActive: focusRuntime.codingActive,
+              idleSec: curSystemIdleSec,
+              sessionMin: focusRuntime.codingSessionMin,
+              lastChatAt: activePetForCoding.lastUserMessageAt,
+              lastDuckAt: duckRuntime.lastDuckAt,
+              lastStuckAt: duckRuntime.lastStuckAt,
+              now,
+            }, codingCfg.stuckDetector) === 'stuck' &&
+            !getRateLimitBlockReason(activePetForCoding.proactive, fakeEv, now, {
+              globalProactive: persistedState.globalProactive,
+            })
+          ) {
+            duckRuntime.lastStuckAt = now;
+            recordProactiveFired(activePetForCoding, 'stuck-prompt', now);
+            lastProactiveDecision = `fired ${activePetForCoding.name}:stuck-prompt`;
+            return {
+              petId: activePetForCoding.id,
+              id: 'stuck-prompt',
+              priority: 2,
+              prompt:
+                `The user has been staring quietly in their code editor for a bit during a ${focusRuntime.codingSessionMin}-minute session. ` +
+                `Offer gently in one short sentence to talk it out in Rubber Duck mode (${codingCfg.rubberDuck.hotkey}).`,
+            };
+          }
+
+          const todayKey = formatLocalDate(now);
+          const snap = codingSessionTracker?.getState(now);
+          const journalEv = { id: 'journal-ready', cooldownMs: 12 * 60 * 60_000 };
+          if (
+            codingCfg.journal.enabled &&
+            effectiveDate.getHours() >= 17 &&
+            lastJournalReadyDate !== todayKey &&
+            snap &&
+            snap.workMinutes >= 10 &&
+            !getRateLimitBlockReason(activePetForCoding.proactive, journalEv, now, {
+              globalProactive: persistedState.globalProactive,
+            })
+          ) {
+            lastJournalReadyDate = todayKey;
+            recordProactiveFired(activePetForCoding, 'journal-ready', now);
+            lastProactiveDecision = `fired ${activePetForCoding.name}:journal-ready`;
+            return {
+              petId: activePetForCoding.id,
+              id: 'journal-ready',
+              priority: 1,
+              fixedText: `Wrapped ${snap.workMinutes}m of coding today across ${snap.sessionsToday} session${snap.sessionsToday === 1 ? '' : 's'}. Check your journal (${codingCfg.journal.hotkey})?`,
+            };
+          }
+        }
+      }
+    }
 
     if (!winningCandidate) {
       lastProactiveDecision = 'skip (no eligible event)';
@@ -2524,6 +3065,7 @@ const ProactiveEngine = {
       return null;
     }
     if (persistedState.settings.proactiveEnabled === false) return null;
+    if (isFocusProactiveMuted()) return null;
     if (proactiveDndUntil !== null && now < proactiveDndUntil) return null;
     if (dndState?.chatOpen || dndState?.chatInputFocused || dndState?.isDragging || dndState?.miniGameOpen) {
       return null;
@@ -3116,34 +3658,199 @@ async function handleStreamChat(webContents, payload, externalController = null,
   const controller = externalController || new AbortController();
   activeStreams.set(requestId, controller);
 
-  const systemPrompt = buildSystemPrompt(context);
-  const conversationMessages = buildConversationMessages(context?.recentMessages);
+  const mode = typeof context?.mode === 'string' && context.mode ? context.mode : 'chat';
+  const buffered = isBufferedCodingMode(mode);
+  const privateMode = isPrivateCodingMode(mode);
+  const codingCfg = getCodingSettings();
 
-  console.log('[LLM] Request:', {
-    requestId,
-    requestType: context?.requestType || 'user',
-    messageCount: conversationMessages.length,
-    systemPrompt,
-  });
+  let systemPrompt = '';
+  let conversationMessages = [];
+  if (mode === 'duck') {
+    const built = buildDuckPrompt(getPetVoiceSummary(context), buildConversationMessages(context?.recentMessages));
+    systemPrompt = built.system;
+    conversationMessages = built.messages;
+  } else if (mode === 'explain') {
+    const built = buildExplainPrompt(getPetVoiceSummary(context), context?._rawSnippet || '');
+    systemPrompt = built.system;
+    conversationMessages = built.messages;
+  } else if (mode === 'journal') {
+    const derived = context?.derivedJournal || upsertTodayJournalDerived() || {
+      date: formatLocalDate(),
+      minutesByCategory: { coding: 0, browser: 0, comms: 0, docs: 0, media: 0, other: 0 },
+      sessions: 0,
+      breaksTaken: 0,
+      petMood: getActivePetMoodLabel(),
+      promptReviews: focusRuntime.promptReviewsToday,
+      duckAhaCount: focusRuntime.duckAhaToday,
+    };
+    const built = buildJournalPrompt(getPetVoiceSummary(context), derived);
+    systemPrompt = built.system;
+    conversationMessages = built.messages;
+  } else if (mode === 'promptReview') {
+    const coachAction = context?.promptCoachAction || 'review';
+    const built = coachAction !== 'review'
+      ? buildPromptRewritePrompt(
+          getPetVoiceSummary(context),
+          context?._rawPrompt || '',
+          coachAction,
+          {
+            lastImproved: context?._lastImproved || '',
+            expanded: Boolean(context?.expanded),
+            extra: context?.extra || '',
+          }
+        )
+      : buildPromptReviewPrompt(
+          getPetVoiceSummary(context),
+          context?._rawPrompt || '',
+          {
+            expanded: Boolean(context?.expanded),
+            maxChars: codingCfg.promptCoach.maxChars,
+          }
+        );
+    systemPrompt = built.system;
+    conversationMessages = built.messages;
+  } else {
+    systemPrompt = buildSystemPrompt(context);
+    conversationMessages = buildConversationMessages(context?.recentMessages);
+  }
+
+  const lastUserMsg = [...conversationMessages].reverse().find((m) => m.role === 'user');
+  const lastUserText = lastUserMsg ? lastUserMsg.content : '';
+  const originalTextForGuard = mode === 'explain'
+    ? String(context?._rawSnippet || '')
+    : mode === 'promptReview'
+      ? String(context?._rawPrompt || '')
+      : '';
 
   const llmCfg = getEffectiveLlmSettings();
   const canUseGemini = Boolean(LLM_CONFIG.geminiFallback && LLM_CONFIG.geminiApiKey);
   const circuitOpen = canUseGemini && Date.now() < ollamaCircuitOpenUntil;
+  const allowCloudFallbackForMode = mode === 'explain'
+    ? codingCfg.explainClipboard.allowCloudFallback
+    : mode === 'promptReview'
+      ? codingCfg.promptCoach.allowCloudFallback
+      : true;
+
+  console.log(
+    '[LLM] Request:',
+    buildSafeLlmLogPayload({
+      requestId,
+      context,
+      messages: conversationMessages,
+      systemPrompt,
+      provider: circuitOpen ? 'gemini' : 'ollama',
+    })
+  );
+
+  let collectedTokens = '';
+  const streamWebContents = buffered
+    ? {
+        isDestroyed: () => webContents.isDestroyed(),
+        send: (channel, data) => {
+          if (channel === 'llm:token' && data?.requestId === requestId && typeof data.token === 'string') {
+            collectedTokens += data.token;
+            return;
+          }
+          if (!webContents.isDestroyed()) {
+            webContents.send(channel, data);
+          }
+        },
+      }
+    : webContents;
+
+  const emitDoneSuccess = () => {
+    if (webContents.isDestroyed()) return;
+    if (!buffered) {
+      webContents.send('llm:done', { requestId, aborted: false });
+      return;
+    }
+
+    const processed = postProcessCodingReply({
+      mode,
+      rawText: collectedTokens,
+      originalText: originalTextForGuard,
+      lastUserText,
+      promptCoachAction: context?.promptCoachAction || 'review',
+      maxChars: codingCfg.promptCoach.maxChars,
+      expanded: Boolean(context?.expanded),
+    });
+
+    if (mode === 'promptReview' && processed.ok) {
+      if (processed.rewriteText) {
+        activePromptReviewSession.lastImprovedText = processed.rewriteText;
+      }
+      activePromptReviewSession.needsClarification = Boolean(processed.needsClarification);
+      if ((context?.promptCoachAction || 'review') === 'review' && !processed.needsClarification) {
+        focusRuntime.promptReviewsToday += 1;
+        upsertTodayJournalDerived(null, null);
+      }
+    }
+
+    if (mode === 'journal' && processed.ok && processed.text) {
+      upsertTodayJournalDerived(null, processed.text);
+    }
+
+    if (mode === 'explain') {
+      clearExplainBuffers();
+    }
+
+    webContents.send('llm:done', {
+      requestId,
+      aborted: false,
+      mode,
+      postProcessed: true,
+      finalText: processed.text,
+      rejected: !processed.ok,
+      reason: processed.reason || null,
+      needsClarification: Boolean(processed.needsClarification),
+      hasRewrite: Boolean(processed.rewriteText),
+    });
+  };
 
   try {
     if (circuitOpen) {
-      console.log('[LLM] Circuit breaker open -> using Gemini fallback directly');
+      if (isCloudGatedMode(mode)) {
+        const gateDec = evaluateCloudGateDecision({
+          mode,
+          allowCloudFallback: allowCloudFallbackForMode,
+          canUseGemini,
+          cloudConfirmed: Boolean(context?.cloudConfirmed),
+        });
+        if (gateDec.emitCloudRequired) {
+          if (!webContents.isDestroyed()) {
+            webContents.send('llm:cloud-required', {
+              requestId,
+              mode,
+              allowCloudFallback: gateDec.allowCloudFallback,
+              geminiConfigured: gateDec.geminiConfigured,
+            });
+          }
+          return;
+        }
+        if (!gateDec.allowCloud) {
+          if (!webContents.isDestroyed()) {
+            webContents.send('llm:error', {
+              requestId,
+              mode,
+              message: gateDec.errorMessage || 'Ollama unavailable; cloud is off for this feature.',
+            });
+          }
+          return;
+        }
+      }
+
+      if (!privateMode) {
+        console.log('[LLM] Circuit breaker open -> using Gemini fallback directly');
+      }
       await streamGemini(
-        webContents,
+        streamWebContents,
         requestId,
         systemPrompt,
         conversationMessages,
         controller.signal,
         jobMeta?.onFirstToken
       );
-      if (!webContents.isDestroyed()) {
-        webContents.send('llm:done', { requestId, aborted: false });
-      }
+      emitDoneSuccess();
       return;
     }
 
@@ -3152,7 +3859,7 @@ async function handleStreamChat(webContents, payload, externalController = null,
     for (let attempt = 0; attempt <= maxRetries; attempt += 1) {
       try {
         await streamOllama(
-          webContents,
+          streamWebContents,
           requestId,
           systemPrompt,
           conversationMessages,
@@ -3161,9 +3868,7 @@ async function handleStreamChat(webContents, payload, externalController = null,
         );
         ollamaConsecutiveFailures = 0;
         ollamaCircuitOpenUntil = 0;
-        if (!webContents.isDestroyed()) {
-          webContents.send('llm:done', { requestId, aborted: false });
-        }
+        emitDoneSuccess();
         return;
       } catch (attemptErr) {
         lastErr = attemptErr;
@@ -3194,8 +3899,9 @@ async function handleStreamChat(webContents, payload, externalController = null,
     }
 
     if (err.name === 'AbortError' || controller.signal.aborted) {
+      if (mode === 'explain') clearExplainBuffers();
       if (!webContents.isDestroyed()) {
-        webContents.send('llm:done', { requestId, aborted: true });
+        webContents.send('llm:done', { requestId, aborted: true, mode });
       }
       return;
     }
@@ -3208,48 +3914,83 @@ async function handleStreamChat(webContents, payload, externalController = null,
       );
     }
 
-    if (isConnectionRefusedError(err) && canUseGemini) {
-      console.log('LLM provider: gemini (fallback)');
-      try {
-        await streamGemini(
-          webContents,
-          requestId,
-          systemPrompt,
-          conversationMessages,
-          controller.signal,
-          jobMeta?.onFirstToken
-        );
-        if (!webContents.isDestroyed()) {
-          webContents.send('llm:done', { requestId, aborted: false });
-        }
-        return;
-      } catch (geminiErr) {
-        if (jobMeta?.timedOut) {
+    if (isConnectionRefusedError(err)) {
+      if (isCloudGatedMode(mode)) {
+        const gateDec = evaluateCloudGateDecision({
+          mode,
+          allowCloudFallback: allowCloudFallbackForMode,
+          canUseGemini,
+          cloudConfirmed: Boolean(context?.cloudConfirmed),
+        });
+        if (gateDec.emitCloudRequired) {
           if (!webContents.isDestroyed()) {
-            webContents.send('llm:error', {
+            webContents.send('llm:cloud-required', {
               requestId,
-              message: 'My backup brain timed out — try again?',
+              mode,
+              allowCloudFallback: gateDec.allowCloudFallback,
+              geminiConfigured: gateDec.geminiConfigured,
             });
           }
           return;
         }
-        if (geminiErr.name === 'AbortError' || controller.signal.aborted) {
+        if (!gateDec.allowCloud) {
+          if (mode === 'explain') clearExplainBuffers();
           if (!webContents.isDestroyed()) {
-            webContents.send('llm:done', { requestId, aborted: true });
+            webContents.send('llm:error', {
+              requestId,
+              mode,
+              message: gateDec.errorMessage || 'Ollama unavailable; cloud is off for this feature.',
+            });
           }
           return;
         }
-        console.error('[LLM] Gemini fallback error:', geminiErr.message);
-        if (!webContents.isDestroyed()) {
-          webContents.send('llm:error', {
-            requestId,
-            message: 'My backup brain had a hiccup — check my Gemini key or connection?',
-          });
+      }
+
+      if (canUseGemini) {
+        if (!privateMode) {
+          console.log('LLM provider: gemini (fallback)');
         }
-        return;
+        try {
+          await streamGemini(
+            streamWebContents,
+            requestId,
+            systemPrompt,
+            conversationMessages,
+            controller.signal,
+            jobMeta?.onFirstToken
+          );
+          emitDoneSuccess();
+          return;
+        } catch (geminiErr) {
+          if (jobMeta?.timedOut) {
+            if (!webContents.isDestroyed()) {
+              webContents.send('llm:error', {
+                requestId,
+                message: 'My backup brain timed out — try again?',
+              });
+            }
+            return;
+          }
+          if (geminiErr.name === 'AbortError' || controller.signal.aborted) {
+            if (mode === 'explain') clearExplainBuffers();
+            if (!webContents.isDestroyed()) {
+              webContents.send('llm:done', { requestId, aborted: true, mode });
+            }
+            return;
+          }
+          console.error('[LLM] Gemini fallback error:', geminiErr.message);
+          if (!webContents.isDestroyed()) {
+            webContents.send('llm:error', {
+              requestId,
+              message: 'My backup brain had a hiccup — check my Gemini key or connection?',
+            });
+          }
+          return;
+        }
       }
     }
 
+    if (mode === 'explain') clearExplainBuffers();
     console.error('[LLM] Ollama error:', err.message);
     if (!webContents.isDestroyed()) {
       const friendlyMessage = isConnectionRefusedError(err)
@@ -3258,6 +3999,11 @@ async function handleStreamChat(webContents, payload, externalController = null,
       webContents.send('llm:error', { requestId, message: friendlyMessage });
     }
   } finally {
+    if (context && typeof context === 'object') {
+      context._rawSnippet = null;
+      context._rawPrompt = null;
+      context._lastImproved = null;
+    }
     activeStreams.delete(requestId);
   }
 }
@@ -3753,6 +4499,67 @@ function buildTrayMenu(contextPetId = null) {
       ],
     },
     {
+      label: 'Coding helper',
+      submenu: [
+        {
+          label: persistedState?.settings?.coding?.enabled === true
+            ? (focusRuntime.active ? 'Status: Coding helper ON (Focus active)' : 'Status: Coding helper ON')
+            : 'Status: Off (default)',
+          enabled: false,
+        },
+        { type: 'separator' },
+        {
+          label: 'Coding helper settings...',
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'settings');
+            }
+          },
+        },
+        {
+          label: focusRuntime.active ? 'Stop focus session' : 'Start focus session',
+          enabled: Boolean(
+            persistedState?.settings?.coding?.enabled === true &&
+            persistedState?.settings?.coding?.focus?.enabled === true
+          ),
+          click: () => {
+            if (focusRuntime.active) {
+              stopFocusSession({ manual: true });
+            } else {
+              startFocusSession({}, { autoStarted: false });
+            }
+          },
+        },
+        {
+          label: 'Daily journal...',
+          enabled: Boolean(
+            persistedState?.settings?.coding?.enabled === true &&
+            persistedState?.settings?.coding?.journal?.enabled === true
+          ),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'journal');
+            }
+          },
+        },
+        {
+          label: 'Prompt library...',
+          enabled: Boolean(
+            persistedState?.settings?.coding?.enabled === true &&
+            persistedState?.settings?.coding?.promptCoach?.enabled === true
+          ),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'library');
+            }
+          },
+        },
+      ],
+    },
+    {
       label: 'Launch at startup',
       type: 'checkbox',
       checked: Boolean(loginSettings.openAtLogin),
@@ -4232,6 +5039,7 @@ function registerIpcHandlers() {
 
       const curSystemIdleSec = safeGetSystemIdleTime();
       const awareness = await ScreenAwareness.probe(now, { curSystemIdleSec });
+      await sampleCodingForegroundApp({ awareness, curSystemIdleSec, now });
 
       const proactiveEvent = ProactiveEngine.evaluateTick(
         {
@@ -4286,6 +5094,7 @@ function registerIpcHandlers() {
         banterEvent,
         awareness,
         longFocus: codingStreakTicks >= PROACTIVE_CONFIG.longFocusStreakTicks,
+        codingFocusState: getPublicFocusState(now),
       };
     }
   );
@@ -4513,7 +5322,521 @@ function registerIpcHandlers() {
 
   ipcMain.on('llm:abort', (_event, requestId) => {
     abortLlmRequest(requestId);
+    clearExplainBuffers();
   });
+
+  // --- Coding helper IPC (all payloads strictly validated) ---
+  function buildSafePetCtx(rawCtx) {
+    const activePet = getPetById(rawCtx?.petId) || getActivePet();
+    return {
+      petId: activePet?.id || 'pet-1',
+      petName: typeof rawCtx?.petName === 'string' ? rawCtx.petName.slice(0, 40) : (activePet?.name || 'Cybercat'),
+      traits: sanitizeTraits(rawCtx?.traits || activePet?.traits),
+      stats: activePet?.stats || { energy: 80, hunger: 30, mood: 70 },
+    };
+  }
+
+  ipcMain.handle('coding:get-settings', () => ({
+    ok: true,
+    coding: getCodingSettings(),
+    promptCoach: getCodingSettings().promptCoach,
+    hotkeyStatuses: codingHotkeyStatuses,
+    focusState: getPublicFocusState(),
+  }));
+
+  ipcMain.handle('coding:set-settings', (_event, patch) => {
+    if (!persistedState) return { ok: false, error: 'State not ready.' };
+    const validated = validateCodingSettingsPatch(patch);
+    if (!validated.ok) return { ok: false, error: validated.error };
+
+    const nextCoding = applyCodingSettingsPatch(persistedState.settings.coding, validated.value);
+    persistedState.settings = {
+      ...persistedState.settings,
+      coding: nextCoding,
+    };
+
+    if (!nextCoding.enabled || !nextCoding.focus.enabled) {
+      if (focusRuntime.active) stopFocusSession({ manual: false });
+    }
+    if (!nextCoding.enabled) {
+      clearExplainBuffers();
+      clearPromptReviewSessionMemory();
+      codingSessionTracker?.reset();
+      lastCodingForegroundDecision = 'none (coding disabled)';
+    }
+
+    flushSaveSync();
+    const scRes = refreshCodingShortcuts();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('coding:settings', {
+        coding: nextCoding,
+        hotkeyStatuses: scRes.statuses,
+      });
+    }
+    return {
+      ok: true,
+      settings: nextCoding,
+      hotkeyStatuses: scRes.statuses,
+    };
+  });
+
+  ipcMain.handle('coding:get-prompt-coach-settings', () => ({
+    ok: true,
+    settings: getCodingSettings().promptCoach,
+    codingEnabled: getCodingSettings().enabled,
+    hotkeyStatuses: codingHotkeyStatuses,
+  }));
+
+  ipcMain.handle('coding:set-prompt-coach-settings', (_event, patch) => {
+    if (!persistedState) return { ok: false, error: 'State not ready.' };
+    const validated = validatePromptCoachSettingsPatch(patch);
+    if (!validated.ok) return { ok: false, error: validated.error };
+
+    const nextCoding = applyCodingSettingsPatch(persistedState.settings.coding, {
+      promptCoach: validated.value,
+    });
+    persistedState.settings = {
+      ...persistedState.settings,
+      coding: nextCoding,
+    };
+    flushSaveSync();
+    const scRes = refreshCodingShortcuts();
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('coding:settings', {
+        coding: nextCoding,
+        hotkeyStatuses: scRes.statuses,
+      });
+    }
+    return {
+      ok: true,
+      settings: nextCoding.promptCoach,
+      hotkeyStatuses: scRes.statuses,
+    };
+  });
+
+  ipcMain.handle('coding:start-focus', (_event, cfg) => {
+    if (cfg !== undefined && (typeof cfg !== 'object' || cfg === null || Array.isArray(cfg))) {
+      return { ok: false, error: 'Invalid focus config' };
+    }
+    return startFocusSession(cfg || {}, { autoStarted: false });
+  });
+
+  ipcMain.handle('coding:stop-focus', () => stopFocusSession({ manual: true }));
+
+  ipcMain.handle('coding:get-focus-state', () => getPublicFocusState());
+
+  ipcMain.handle('coding:start-duck', () => {
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.rubberDuck.enabled) {
+      return { ok: false, error: 'Rubber Duck mode is disabled in Coding helper settings.' };
+    }
+    duckRuntime.active = true;
+    duckRuntime.lastDuckAt = Date.now();
+    return { ok: true };
+  });
+
+  ipcMain.handle('coding:stop-duck', (_event, payload) => {
+    if (payload !== undefined && (typeof payload !== 'object' || payload === null || Array.isArray(payload))) {
+      return { ok: false, error: 'Invalid stopDuck payload' };
+    }
+    duckRuntime.active = false;
+    if (payload?.solved === true) {
+      focusRuntime.duckAhaToday += 1;
+      upsertTodayJournalDerived(null, null);
+    }
+    return { ok: true, solved: Boolean(payload?.solved), duckAhaToday: focusRuntime.duckAhaToday };
+  });
+
+  ipcMain.handle('coding:explain-clipboard', (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid explain payload' };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.explainClipboard.enabled) {
+      clearExplainBuffers();
+      return { ok: false, error: 'Explain clipboard is disabled in Coding helper settings.' };
+    }
+
+    const { confirmed, requestId, cloudConfirmed, petContext, readClipboard } = payload;
+    if (confirmed === false) {
+      clearExplainBuffers();
+      return { ok: true, canceled: true };
+    }
+
+    if (confirmed === 'preview') {
+      const rawText = String(clipboard.readText() || '').trim();
+      if (!rawText) {
+        clearExplainBuffers();
+        return { ok: true, empty: true, preview: '' };
+      }
+      pendingExplainSnippet = rawText.slice(0, 8000);
+      const preview = pendingExplainSnippet.replace(/\s+/g, ' ').trim().slice(0, 80);
+      return { ok: true, empty: false, preview };
+    }
+
+    if (confirmed !== true) {
+      return { ok: false, error: 'confirmed must be true, false, or "preview"' };
+    }
+
+    const sender = _event.sender;
+    const isCloudRetry = Boolean(cloudConfirmed);
+    let snippet = isCloudRetry
+      ? (pendingExplainCloudSnippet || pendingExplainSnippet)
+      : pendingExplainSnippet;
+
+    if (!snippet && readClipboard === true) {
+      const directRead = String(clipboard.readText() || '').trim();
+      if (directRead) snippet = directRead.slice(0, 8000);
+    }
+    pendingExplainSnippet = null;
+
+    if (!snippet || !snippet.trim()) {
+      return { ok: false, error: 'Clipboard is empty — copy a short snippet first.' };
+    }
+
+    if (!isCloudRetry && codingCfg.explainClipboard.allowCloudFallback) {
+      pendingExplainCloudSnippet = snippet;
+    } else if (isCloudRetry) {
+      pendingExplainCloudSnippet = null;
+    }
+
+    const reqId = typeof requestId === 'string' && requestId.trim()
+      ? requestId.trim()
+      : `exp-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    enqueueLlmRequest(sender, {
+      requestId: reqId,
+      context: {
+        ...buildSafePetCtx(petContext),
+        requestType: 'user',
+        mode: 'explain',
+        cloudConfirmed: isCloudRetry,
+        _rawSnippet: snippet,
+      },
+    });
+    snippet = null;
+    return { ok: true, requestId: reqId };
+  });
+
+  ipcMain.handle('coding:get-journal', (_event, date) => {
+    const codingCfg = getCodingSettings();
+    const targetDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+      ? date.trim()
+      : formatLocalDate();
+    if (codingCfg.enabled && codingCfg.journal.enabled && targetDate === formatLocalDate()) {
+      upsertTodayJournalDerived(null, null);
+    }
+    const entries = sanitizeCodingSettings(persistedState?.settings?.coding).journalEntries;
+    const entry = entries.find((e) => e.date === targetDate) || {
+      date: targetDate,
+      minutesByCategory: { coding: 0, browser: 0, comms: 0, docs: 0, media: 0, other: 0 },
+      sessions: 0,
+      breaksTaken: 0,
+      petMood: getActivePetMoodLabel(),
+      promptReviews: 0,
+      duckAhaCount: 0,
+    };
+    return {
+      ok: true,
+      entry,
+      entries,
+      fallbackText: entry.summaryText || formatDerivedJournalFallback(entry),
+    };
+  });
+
+  ipcMain.handle('coding:copy-journal', (_event, date) => {
+    const targetDate = typeof date === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(date.trim())
+      ? date.trim()
+      : formatLocalDate();
+    const entries = sanitizeCodingSettings(persistedState?.settings?.coding).journalEntries;
+    const entry = entries.find((e) => e.date === targetDate) || upsertTodayJournalDerived(null, null) || {
+      date: targetDate,
+      minutesByCategory: { coding: 0, browser: 0, comms: 0, docs: 0, media: 0, other: 0 },
+      sessions: 0,
+      breaksTaken: 0,
+      petMood: getActivePetMoodLabel(),
+      promptReviews: 0,
+      duckAhaCount: 0,
+    };
+    const text = entry.summaryText || formatDerivedJournalFallback(entry);
+    clipboard.writeText(text);
+    return { ok: true, text };
+  });
+
+  ipcMain.handle('coding:start-prompt-review', (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid startPromptReview payload' };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.promptCoach.enabled) {
+      return { ok: false, error: 'Prompt coach is disabled in Coding helper settings.' };
+    }
+    const { source, draftText } = payload;
+    if (source !== 'clipboard' && source !== 'draft') {
+      return { ok: false, error: 'source must be "clipboard" or "draft"' };
+    }
+
+    if (source === 'clipboard') {
+      const raw = String(clipboard.readText() || '').trim();
+      if (!raw) {
+        pendingPromptReviewClipboard = null;
+        return { ok: false, error: 'Clipboard is empty — copy or type a prompt first.', empty: true, preview: '' };
+      }
+      pendingPromptReviewClipboard = raw.slice(0, 8000);
+      const preview = pendingPromptReviewClipboard.replace(/\s+/g, ' ').trim().slice(0, 80);
+      return {
+        ok: true,
+        source: 'clipboard',
+        preview,
+        empty: false,
+        requiresCloudConfirm: false,
+        mode: 'promptReview',
+      };
+    }
+
+    const cleanDraft = typeof draftText === 'string' ? draftText.trim() : '';
+    if (!cleanDraft) {
+      return { ok: false, error: 'Enter a prompt draft to review.', empty: true, preview: '' };
+    }
+    pendingPromptReviewClipboard = null;
+    const preview = cleanDraft.replace(/\s+/g, ' ').trim().slice(0, 80);
+    return {
+      ok: true,
+      source: 'draft',
+      preview,
+      empty: false,
+      requiresCloudConfirm: false,
+      mode: 'promptReview',
+    };
+  });
+
+  ipcMain.handle('coding:submit-prompt-review', (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid submitPromptReview payload' };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.promptCoach.enabled) {
+      clearPromptReviewSessionMemory();
+      return { ok: false, error: 'Prompt coach is disabled.' };
+    }
+
+    const { promptText, expanded, requestId, cloudConfirmed, petContext } = payload;
+    const rawFromArg = typeof promptText === 'string' ? promptText.trim() : '';
+    const promptToReview = rawFromArg || pendingPromptReviewClipboard || activePromptReviewSession.originalText || '';
+    pendingPromptReviewClipboard = null;
+
+    if (!promptToReview) {
+      return { ok: false, error: 'No prompt found to review.' };
+    }
+
+    activePromptReviewSession.originalText = promptToReview.slice(0, 8000);
+    activePromptReviewSession.originalPreview200 = activePromptReviewSession.originalText
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 200);
+    activePromptReviewSession.needsClarification = false;
+
+    const reqId = typeof requestId === 'string' && requestId.trim()
+      ? requestId.trim()
+      : `prv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    enqueueLlmRequest(_event.sender, {
+      requestId: reqId,
+      context: {
+        ...buildSafePetCtx(petContext),
+        requestType: 'user',
+        mode: 'promptReview',
+        promptCoachAction: 'review',
+        expanded: Boolean(expanded),
+        cloudConfirmed: Boolean(cloudConfirmed),
+        _rawPrompt: activePromptReviewSession.originalText,
+      },
+    });
+    return { ok: true, requestId: reqId };
+  });
+
+  ipcMain.handle('coding:prompt-coach-followup', (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid promptCoachFollowup payload' };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.promptCoach.enabled) {
+      return { ok: false, error: 'Prompt coach is disabled.' };
+    }
+
+    const { keyword, currentPrompt, lastImproved, requestId, expanded, cloudConfirmed, petContext } = payload;
+    if (typeof keyword !== 'string' || !keyword.trim()) {
+      return { ok: false, error: 'Follow-up text is required.' };
+    }
+
+    const cmd = parsePromptCoachCommand(keyword);
+    const basePrompt = (typeof currentPrompt === 'string' && currentPrompt.trim())
+      ? currentPrompt.trim().slice(0, 8000)
+      : activePromptReviewSession.originalText;
+    const latestRewrite = (typeof lastImproved === 'string' && lastImproved.trim())
+      ? lastImproved.trim().slice(0, 8000)
+      : activePromptReviewSession.lastImprovedText;
+
+    if (cmd.type === 'exit') {
+      clearPromptReviewSessionMemory();
+      return { ok: true, action: 'exit' };
+    }
+
+    if (cmd.type === 'expand') {
+      return {
+        ok: true,
+        action: 'expand',
+        expandedNext: true,
+        message: 'Expanded length unlocked for the next reply.',
+      };
+    }
+
+    if (cmd.type === 'compare') {
+      if (!basePrompt && !latestRewrite) {
+        return { ok: false, action: 'compare', error: 'Run a review first before comparing.' };
+      }
+      const blocks = formatCompareBlocks(
+        activePromptReviewSession.originalPreview200 || basePrompt,
+        latestRewrite || '(no rewrite yet — try "more specific" or re-run review)',
+      );
+      return { ok: true, action: 'compare', ...blocks };
+    }
+
+    if (cmd.type === 'save') {
+      const bodyToSave = latestRewrite || basePrompt;
+      if (!bodyToSave) {
+        return { ok: false, action: 'save', error: 'Nothing to save yet.' };
+      }
+      const lib = Array.isArray(persistedState.promptLibrary) ? persistedState.promptLibrary : [];
+      const res = addPrompt(lib, { title: cmd.title, body: bodyToSave }, Date.now());
+      if (!res.ok) {
+        return { ok: false, action: 'save', error: res.message };
+      }
+      persistedState.promptLibrary = res.library;
+      flushSaveSync();
+      return {
+        ok: true,
+        action: 'save',
+        entry: res.entry,
+        message: `Saved. (${res.entry.id})`,
+      };
+    }
+
+    if (!basePrompt) {
+      return { ok: false, error: 'No active prompt draft in session. Paste a prompt or press Ctrl+Alt+P.' };
+    }
+
+    const reqId = typeof requestId === 'string' && requestId.trim()
+      ? requestId.trim()
+      : `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+    if (cmd.type === 'clarification') {
+      const combined = `${basePrompt}\n\nAdditional user clarification: ${cmd.text}`;
+      activePromptReviewSession.originalText = combined.slice(0, 8000);
+      enqueueLlmRequest(_event.sender, {
+        requestId: reqId,
+        context: {
+          ...buildSafePetCtx(petContext),
+          requestType: 'user',
+          mode: 'promptReview',
+          promptCoachAction: 'review',
+          expanded: Boolean(expanded),
+          cloudConfirmed: Boolean(cloudConfirmed),
+          _rawPrompt: activePromptReviewSession.originalText,
+        },
+      });
+      return { ok: true, action: 'review', requestId: reqId };
+    }
+
+    // rewrite or why
+    enqueueLlmRequest(_event.sender, {
+      requestId: reqId,
+      context: {
+        ...buildSafePetCtx(petContext),
+        requestType: 'user',
+        mode: 'promptReview',
+        promptCoachAction: cmd.mode,
+        expanded: Boolean(expanded),
+        cloudConfirmed: Boolean(cloudConfirmed),
+        extra: cmd.extra || '',
+        _rawPrompt: basePrompt,
+        _lastImproved: latestRewrite,
+      },
+    });
+    return { ok: true, action: cmd.mode, requestId: reqId };
+  });
+
+  ipcMain.handle('coding:cancel-preview', (_event, mode) => {
+    if (mode === 'explain') {
+      clearExplainBuffers();
+    } else if (mode === 'promptReview') {
+      pendingPromptReviewClipboard = null;
+      if (!activePromptReviewSession.lastImprovedText) {
+        clearPromptReviewSessionMemory();
+      }
+    } else {
+      clearExplainBuffers();
+      clearPromptReviewSessionMemory();
+    }
+    return { ok: true };
+  });
+
+  ipcMain.handle('coding:save-prompt', (_event, entryPayload) => {
+    if (!persistedState || !entryPayload || typeof entryPayload !== 'object' || Array.isArray(entryPayload)) {
+      return { ok: false, error: 'Invalid prompt library payload.' };
+    }
+    const unknownKeys = Object.keys(entryPayload).filter((k) => !['title', 'body'].includes(k));
+    if (unknownKeys.length > 0) {
+      return { ok: false, error: `Unknown keys in prompt save: ${unknownKeys.join(', ')}` };
+    }
+    if (typeof entryPayload.body !== 'string' || !entryPayload.body.trim()) {
+      return { ok: false, error: 'Prompt body is required.' };
+    }
+    if (entryPayload.title !== undefined && entryPayload.title !== null && typeof entryPayload.title !== 'string') {
+      return { ok: false, error: 'Prompt title must be a string.' };
+    }
+
+    const lib = Array.isArray(persistedState.promptLibrary) ? persistedState.promptLibrary : [];
+    const res = addPrompt(lib, { title: entryPayload.title, body: entryPayload.body }, Date.now());
+    if (!res.ok) {
+      return { ok: false, error: res.message };
+    }
+    persistedState.promptLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, entry: res.entry };
+  });
+
+  ipcMain.handle('coding:list-prompts', (_event, query) => {
+    if (query !== undefined && query !== null && typeof query !== 'string') {
+      return { ok: false, error: 'Search query must be a string.' };
+    }
+    const lib = sanitizePromptLibrary(persistedState?.promptLibrary);
+    return {
+      ok: true,
+      items: searchPrompts(lib, query || ''),
+      total: lib.length,
+    };
+  });
+
+  ipcMain.handle('coding:delete-prompt', (_event, id) => {
+    if (typeof id !== 'string' || !id.trim()) {
+      return { ok: false, error: 'Valid prompt id is required.' };
+    }
+    const lib = sanitizePromptLibrary(persistedState?.promptLibrary);
+    const res = removePrompt(lib, id.trim());
+    if (!res.removed) {
+      return { ok: false, error: 'Prompt entry not found.' };
+    }
+    persistedState.promptLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, removed: true };
+  });
+
+  ipcMain.handle('coding:get-last-decision', () => ({
+    decision: lastCodingForegroundDecision,
+    focus: getPublicFocusState(),
+    hotkeyStatuses: codingHotkeyStatuses,
+  }));
 }
 
 if (gotSingleInstanceLock) {
@@ -4644,13 +5967,23 @@ if (gotSingleInstanceLock) {
     globalShortcut.register('CommandOrControl+Alt+S', () => {
       triggerSnackSpawn();
     });
+
+    refreshCodingShortcuts();
   });
 
   app.on('will-quit', () => {
+    for (const acc of codingRegisteredShortcuts) {
+      try {
+        globalShortcut.unregister(acc);
+      } catch (_) {}
+    }
+    codingRegisteredShortcuts = [];
     globalShortcut.unregisterAll();
   });
 
   app.on('before-quit', () => {
+    clearExplainBuffers();
+    clearPromptReviewSessionMemory();
     isQuitting = true;
     while (llmQueue.length > 0) {
       const dropped = llmQueue.shift();

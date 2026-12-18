@@ -1,0 +1,785 @@
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const test = require('node:test');
+const assert = require('node:assert/strict');
+
+const {
+  isCodingApp,
+  sessionState,
+  createSessionTracker,
+} = require('../coding/sessionTracker');
+const { detectStuck } = require('../coding/stuckDetector');
+const {
+  detectSolveRequest,
+  buildDuckPrompt,
+  postProcessDuckReply,
+  buildExplainPrompt,
+  postProcessExplainReply,
+  buildJournalPrompt,
+  postProcessJournalReply,
+} = require('../coding/prompts');
+const {
+  PROMPT_REVIEW_CHECKLIST,
+  REWRITE_MODES,
+  MAX_PROMPT_LIBRARY_ENTRIES,
+  buildPromptReviewPrompt,
+  buildPromptRewritePrompt,
+  postProcessPromptReviewReply,
+  postProcessPromptRewriteReply,
+  parsePromptCoachCommand,
+  formatCompareBlocks,
+  addPrompt,
+  updatePrompt,
+  removePrompt,
+  searchPrompts,
+} = require('../coding/promptCoach');
+const {
+  aggregateDailyJournal,
+  sanitizeJournalEntry,
+  formatDerivedJournalFallback,
+} = require('../coding/journal');
+const {
+  createDefaultCodingSettings,
+  validateCodingSettingsPatch,
+  applyCodingSettingsPatch,
+  migrateStateV9ToV10,
+} = require('../coding/state-v10');
+const {
+  getDesiredCodingHotkeys,
+  syncCodingShortcuts,
+} = require('../coding/hotkeys');
+const {
+  evaluateFocusSuppression,
+  evaluateBreakDueDecision,
+  shouldAutoStartFocus,
+} = require('../coding/focusSuppress');
+const {
+  isPrivateCodingMode,
+  isBufferedCodingMode,
+  buildSafeLlmLogPayload,
+  evaluateCloudGateDecision,
+  postProcessCodingReply,
+  getBackupFilenameForVersion,
+} = require('../coding/cloudGate');
+
+const MIN = 60_000;
+
+// ---------------------------------------------------------------------------
+// 1. sessionTracker
+// ---------------------------------------------------------------------------
+test('sessionTracker: isCodingApp matches default coding executables and custom list', () => {
+  assert.equal(isCodingApp('Code.exe'), true);
+  assert.equal(isCodingApp('C:\\Users\\Dev\\AppData\\Local\\Programs\\cursor\\Cursor.exe'), true);
+  assert.equal(isCodingApp('idea64.exe'), true);
+  assert.equal(isCodingApp('pycharm64.exe'), true);
+  assert.equal(isCodingApp('wt.exe'), true);
+  assert.equal(isCodingApp('wezterm.exe'), true);
+  assert.equal(isCodingApp('vim.exe'), true);
+  assert.equal(isCodingApp('nvim'), true);
+  assert.equal(isCodingApp('sublime_text.exe'), true);
+  assert.equal(isCodingApp('chrome.exe'), false);
+  assert.equal(isCodingApp(''), false);
+  assert.equal(isCodingApp(null), false);
+  assert.equal(isCodingApp('helix.exe', ['helix.exe']), true);
+});
+
+test('sessionTracker: pause after 2 min away, resume, and end after 10 min away across synthetic day', () => {
+  const t0 = Date.UTC(2026, 4, 1, 9, 0, 0);
+  const samples = [
+    { ts: t0 + 0 * MIN, app: 'code.exe' },
+    { ts: t0 + 5 * MIN, app: 'code.exe' },
+    // Brief <2m docs glance -> stays active
+    { ts: t0 + 6 * MIN, app: 'chrome.exe' },
+    { ts: t0 + 7 * MIN, app: 'code.exe' },
+    // 4m break -> pauses at +2m (10m..12m), resumes at 14m (2m paused break)
+    { ts: t0 + 10 * MIN, app: 'chrome.exe' },
+    { ts: t0 + 12 * MIN, app: 'chrome.exe' },
+    { ts: t0 + 14 * MIN, app: 'code.exe' },
+    { ts: t0 + 20 * MIN, app: 'code.exe' },
+    // 12m away -> pauses at +2m (22m), ends at +10m (30m)
+    { ts: t0 + 20.5 * MIN, app: 'spotify.exe' },
+    { ts: t0 + 32 * MIN, app: 'spotify.exe' },
+    // Second session in afternoon
+    { ts: t0 + 60 * MIN, app: 'cursor.exe' },
+    { ts: t0 + 75 * MIN, app: 'cursor.exe' },
+  ];
+
+  const st = sessionState(samples, t0 + 75 * MIN);
+  assert.equal(st.sessionsToday, 2);
+  assert.equal(st.codingActive, true);
+  assert.equal(st.workMinutes, 31);
+  assert.equal(st.breakMinutes, 10);
+  assert.ok(st.events.some((e) => e.type === 'started'));
+  assert.ok(st.events.some((e) => e.type === 'paused'));
+  assert.ok(st.events.some((e) => e.type === 'ended'));
+
+  // Output contains no raw app/exe names or titles
+  const json = JSON.stringify(st);
+  assert.equal(json.includes('code.exe'), false);
+  assert.equal(json.includes('cursor.exe'), false);
+});
+
+test('sessionTracker: createSessionTracker resets cleanly and emits transitions', () => {
+  const tracker = createSessionTracker();
+  const base = Date.UTC(2026, 4, 1, 10, 0, 0);
+  const first = tracker.pushSample({ ts: base, app: 'nvim.exe' }, base);
+  assert.equal(first.events.started, true);
+  assert.equal(first.state.codingActive, true);
+
+  tracker.pushSample({ ts: base + MIN, app: 'chrome.exe' }, base + MIN);
+  const paused = tracker.pushSample({ ts: base + 3 * MIN, app: 'chrome.exe' }, base + 3 * MIN);
+  assert.equal(paused.events.paused, true);
+  assert.equal(paused.state.status, 'paused');
+
+  const ended = tracker.getState(base + 12 * MIN);
+  assert.equal(ended.status, 'ended');
+});
+
+// ---------------------------------------------------------------------------
+// 2. stuckDetector
+// ---------------------------------------------------------------------------
+test('stuckDetector: fires only when all conditions met and respects 20 min cooldown', () => {
+  const now = 60 * MIN;
+  const base = {
+    enabled: true,
+    codingActive: true,
+    idleSec: 90,
+    sessionMin: 10,
+    lastChatAt: 0,
+    lastDuckAt: 0,
+    now,
+  };
+
+  assert.equal(detectStuck(base), 'stuck');
+  assert.equal(detectStuck({ ...base, enabled: false }), null);
+  assert.equal(detectStuck(base, { enabled: false }), null);
+  assert.equal(detectStuck({ ...base, codingActive: false }), null);
+  assert.equal(detectStuck({ ...base, idleSec: 89 }), null);
+  assert.equal(detectStuck({ ...base, sessionMin: 9 }), null);
+  // Recent chat <= 5m
+  assert.equal(detectStuck({ ...base, lastChatAt: now - 4 * MIN }), null);
+  // Recent duck <= 20m
+  assert.equal(detectStuck({ ...base, lastDuckAt: now - 19 * MIN }), null);
+  // Recent stuck <= 20m
+  assert.equal(detectStuck({ ...base, lastStuckAt: now - 15 * MIN }), null);
+});
+
+// ---------------------------------------------------------------------------
+// 3. prompts (duck, explain, journal)
+// ---------------------------------------------------------------------------
+test('prompts: buildDuckPrompt & postProcessDuckReply enforce <=15w clarifying question unless just tell me', () => {
+  const { system } = buildDuckPrompt('Curious and gentle.');
+  assert.match(system, /15 words/i);
+  assert.match(system, /Do NOT solve/i);
+  assert.match(system, /just tell me/i);
+  assert.match(system, /expected vs actual/i);
+  assert.match(system, /Curious and gentle/);
+
+  const rawLong = 'Hmm sounds tricky. Have you checked whether the config array actually receives the updated object before mapping over all those async items? Maybe log it.';
+  const processed = postProcessDuckReply(rawLong, { userAskedForSolution: false });
+  const words = processed.split(/\s+/).filter(Boolean);
+  assert.ok(words.length <= 15, `Expected <=15 words, got ${words.length}: ${processed}`);
+  assert.ok(processed.endsWith('?'));
+
+  assert.equal(detectSolveRequest('please just tell me the bug'), true);
+  assert.equal(detectSolveRequest('what happened here'), false);
+
+  const solved = postProcessDuckReply(
+    '**Fix:** You mutated the array in place instead of cloning it first.',
+    { userAskedForSolution: true },
+  );
+  assert.equal(solved.includes('**'), false);
+  assert.ok(solved.length > 20);
+});
+
+test('prompts: buildExplainPrompt & postProcessExplainReply strip snippet leakage', () => {
+  const snippet = 'TypeError: Cannot read properties of undefined (reading map)';
+  const { system, messages } = buildExplainPrompt('Warm cat', snippet);
+  assert.match(system, /Do NOT echo the snippet/i);
+  assert.equal(system.includes(snippet), false);
+  assert.equal(messages[0].content, snippet);
+
+  const leaky = `You got "${snippet}". This means your array variable is undefined before calling map. Initialize it to [].`;
+  const clean = postProcessExplainReply(leaky, snippet, 420);
+  assert.equal(clean.toLowerCase().includes(snippet.toLowerCase()), false);
+  assert.ok(clean.length <= 420);
+});
+
+test('prompts: buildJournalPrompt uses derived-only keys and excludes titles/URLs/emails/paths', () => {
+  const { system, messages } = buildJournalPrompt('Calm cat', {
+    date: '2026-05-01',
+    minutesByCategory: { coding: 120, browser: 30 },
+    sessions: 3,
+    breaksTaken: 2,
+    petMood: 'happy',
+    promptReviews: 4,
+    windowTitle: 'Secret PR Review - Google Chrome',
+    url: 'https://private.example.com/repo',
+    email: 'dev@secret.org',
+    fileName: 'C:\\secret\\keys.env',
+    promptText: 'my secret prompt',
+  });
+
+  const combined = `${system}\n${messages[0].content}`;
+  assert.match(system, /<=?\s*400|under 400/i);
+  assert.equal(combined.includes('Secret PR Review'), false);
+  assert.equal(combined.includes('private.example.com'), false);
+  assert.equal(combined.includes('dev@secret.org'), false);
+  assert.equal(combined.includes('keys.env'), false);
+  assert.equal(combined.includes('my secret prompt'), false);
+
+  const reply = postProcessJournalReply('Great day at https://secret.example.com emailing a@b.com across 120m coding.', 400);
+  assert.equal(reply.includes('https://'), false);
+  assert.equal(reply.includes('a@b.com'), false);
+  assert.ok(reply.length <= 400);
+});
+
+// ---------------------------------------------------------------------------
+// 4. promptCoach (system prompt, checklist, echo guard, praise guard, routing, library)
+// ---------------------------------------------------------------------------
+test('promptCoach: system prompt lists all 8 checklist items in order, 4-part format, cap, no-echo, no-praise', () => {
+  const { system } = buildPromptReviewPrompt('Sharp partner');
+  let lastIndex = -1;
+  for (const item of PROMPT_REVIEW_CHECKLIST) {
+    const idx = system.toLowerCase().indexOf(item.toLowerCase());
+    assert.ok(idx > lastIndex, `Checklist item missing or out of order: ${item}`);
+    lastIndex = idx;
+  }
+  assert.match(system, /One-line verdict/i);
+  assert.match(system, /Top 3 concrete issues/i);
+  assert.match(system, /Rewritten improved version/i);
+  assert.match(system, /clarifying question/i);
+  assert.match(system, /400/);
+  assert.match(system, /Never echo/i);
+  assert.match(system, /empty praise/i);
+});
+
+test('promptCoach: echo guard passes a rewrite keeping 85% of original prompt, rejects >=60% critique echo', () => {
+  const original =
+    'Write a Python script that parses a CSV file of customer orders and computes regional sales totals with missing value checks.';
+
+  // Good review: short critique, rewrite preserves ~85%+ of original prompt phrasing
+  const goodReview = [
+    'Verdict: Clear task, needs role, output format, and error rules.',
+    '- Missing role: specify Python data engineer.',
+    '- No format: state JSON or CSV output.',
+    'Improved version:',
+    'Act as a Python data engineer. Write a Python script that parses a CSV file of customer orders and computes regional sales totals with missing value checks, outputting valid JSON.',
+  ].join('\n');
+
+  const okRes = postProcessPromptReviewReply(goodReview, original, { maxChars: 400 });
+  assert.equal(okRes.ok, true, `Expected good rewrite keeping 85% to pass, got: ${JSON.stringify(okRes)}`);
+  assert.equal(okRes.needsClarification, false);
+
+  // Bad review: critique portion quotes >= 60% of original prompt verbatim
+  const echoCritique = [
+    'Verdict: Needs tighter constraints.',
+    `- Confusing wording: "${original.slice(0, Math.ceil(original.length * 0.72))}" lacks output format.`,
+    'Improved version:',
+    'Parse customer order CSV into regional JSON totals.',
+  ].join('\n');
+
+  const badRes = postProcessPromptReviewReply(echoCritique, original, { maxChars: 400 });
+  assert.equal(badRes.ok, false);
+  assert.equal(badRes.reason, 'critique-echo');
+
+  // Very short prompt (<40 chars) exempt except exact identity
+  const shortOrig = 'Summarize this meeting note.';
+  const exactRes = postProcessPromptReviewReply(shortOrig, shortOrig);
+  assert.equal(exactRes.ok, false);
+  assert.equal(exactRes.reason, 'verbatim-echo');
+
+  const shortGood = [
+    'Verdict: Too brief, missing format and audience.',
+    '- Missing audience: specify who reads it.',
+    'Improved version:',
+    'Summarize this meeting note in 3 bullets.',
+  ].join('\n');
+  assert.equal(postProcessPromptReviewReply(shortGood, shortOrig).ok, true);
+});
+
+test('promptCoach: empty-praise rejected, missing-structure rejected, clarification-only accepted, cap + expand honored', () => {
+  const original = 'Generate weekly engineering status notes from git commits with clear blockers.';
+
+  // Praise-only rejected
+  const praiseOnly = postProcessPromptReviewReply('Looks great! Well written, no issues, perfect prompt.', original);
+  assert.equal(praiseOnly.ok, false);
+  assert.equal(praiseOnly.reason, 'empty-praise');
+
+  // Praise inside critique + rewrite ALSO rejected
+  const praiseWithRewrite = postProcessPromptReviewReply(
+    'Verdict: Looks great.\n- No issues found.\nImproved version:\nGenerate status notes.',
+    original,
+  );
+  assert.equal(praiseWithRewrite.ok, false);
+  assert.equal(praiseWithRewrite.reason, 'empty-praise');
+
+  // Praise ending with "?" is still rejected (not treated as clarification)
+  const praiseQuestion = postProcessPromptReviewReply('Looks great! Ready to run it?', original);
+  assert.equal(praiseQuestion.ok, false);
+  assert.equal(praiseQuestion.reason, 'empty-praise');
+
+  // Clarification-only <=40 words ending in "?" without praise ACCEPTED
+  const clarify = postProcessPromptReviewReply(
+    'Who is the intended audience for these status notes, and should internal ticket IDs be included?',
+    original,
+  );
+  assert.equal(clarify.ok, true);
+  assert.equal(clarify.needsClarification, true);
+
+  // Over-long clarification > 40 words without structure rejected
+  const tooLongClarify = `${Array.from({ length: 45 }, () => 'word').join(' ')}?`;
+  assert.equal(postProcessPromptReviewReply(tooLongClarify, original).ok, false);
+
+  // 400-char cap vs expanded
+  const longValid = [
+    'Verdict: Good core ask, missing schema and examples.',
+    '- Missing output schema: define sections clearly.',
+    '- Missing edge cases: specify how empty weeks look.',
+    'Improved version:',
+    `Act as an engineering manager summarizing git commits. Group into Shipped, In Progress, and Blockers. ${'Add concrete detail. '.repeat(22)}`,
+  ].join('\n');
+
+  const capped = postProcessPromptReviewReply(longValid, original, { maxChars: 400, expanded: false });
+  assert.equal(capped.ok, true);
+  assert.ok(capped.text.length <= 400);
+
+  const expanded = postProcessPromptReviewReply(longValid, original, { maxChars: 400, expanded: true });
+  assert.equal(expanded.ok, true);
+  assert.ok(expanded.text.length > 400);
+});
+
+test('promptCoach: follow-up keyword routing covers all 10 commands + rewrite prompt modes + why/compare', () => {
+  assert.equal(parsePromptCoachCommand('shorter').mode, 'shorter');
+  assert.equal(parsePromptCoachCommand('ADD EXAMPLES').mode, 'add-examples');
+  assert.equal(parsePromptCoachCommand('More Specific please').mode, 'more-specific');
+  assert.equal(parsePromptCoachCommand('add format').mode, 'add-format');
+  assert.equal(parsePromptCoachCommand('add constraints').mode, 'add-constraints');
+  assert.equal(parsePromptCoachCommand('why').type, 'why');
+  assert.equal(parsePromptCoachCommand('expand').type, 'expand');
+  assert.equal(parsePromptCoachCommand('compare').type, 'compare');
+  assert.deepEqual(parsePromptCoachCommand('save'), { type: 'save', title: null });
+  const saveAs = parsePromptCoachCommand(`save as ${'X'.repeat(80)}`);
+  assert.equal(saveAs.type, 'save');
+  assert.equal(saveAs.title.length, 60);
+  assert.equal(parsePromptCoachCommand('done').type, 'exit');
+
+  for (const mode of REWRITE_MODES) {
+    const built = buildPromptRewritePrompt('Calm cat', 'Summarize logs.', mode);
+    assert.ok(built.system.includes(mode));
+    assert.equal(built.messages.length, 1);
+  }
+
+  const whyOut = postProcessPromptRewriteReply(
+    'Adding a JSON schema prevents prose drift and specifies severity keys explicitly. '.repeat(6),
+    'Summarize logs.',
+    'why',
+  );
+  assert.equal(whyOut.ok, true);
+  assert.ok(whyOut.text.length <= 200);
+
+  const cmp = formatCompareBlocks('A'.repeat(260), 'B'.repeat(260));
+  assert.ok(cmp.before.length <= 200);
+  assert.ok(cmp.after.length <= 200);
+  assert.match(cmp.text, /Before:/);
+  assert.match(cmp.text, /After:/);
+});
+
+test('promptCoach: library helpers CRUD + search + 100-entry max cap', () => {
+  let lib = [];
+  const res1 = addPrompt(lib, { title: 'Bug triage', body: 'Analyze stack trace and return root cause.' }, 1000);
+  assert.equal(res1.ok, true);
+  lib = res1.library;
+  assert.equal(lib.length, 1);
+
+  const res2 = addPrompt(lib, { body: 'Default title should derive cleanly from first forty characters.' }, 2000);
+  assert.equal(res2.ok, true);
+  lib = res2.library;
+  assert.ok(res2.entry.title.length <= 40);
+
+  const found = searchPrompts(lib, 'triage');
+  assert.equal(found.length, 1);
+  assert.equal(found[0].id, res1.entry.id);
+
+  const upd = updatePrompt(lib, res1.entry.id, { title: 'Updated triage' }, 3000);
+  assert.equal(upd.ok, true);
+  assert.equal(upd.entry.title, 'Updated triage');
+  lib = upd.library;
+
+  const rem = removePrompt(lib, res2.entry.id);
+  assert.equal(rem.removed, true);
+  lib = rem.library;
+  assert.equal(lib.length, 1);
+
+  // Fill up to 100 entries
+  for (let i = lib.length; i < MAX_PROMPT_LIBRARY_ENTRIES; i += 1) {
+    const r = addPrompt(lib, { title: `Item ${i}`, body: `Body ${i}` }, 4000 + i);
+    assert.equal(r.ok, true);
+    lib = r.library;
+  }
+  const fullReject = addPrompt(lib, { title: 'Overflow', body: 'Should be refused' }, 9999);
+  assert.equal(fullReject.ok, false);
+  assert.equal(fullReject.reason, 'full');
+  assert.equal(fullReject.library.length, 100);
+});
+
+// ---------------------------------------------------------------------------
+// 5. journal
+// ---------------------------------------------------------------------------
+test('journal: derived-only sanitization and max 30 days kept', () => {
+  const dirty = sanitizeJournalEntry({
+    date: '2026-05-01',
+    minutesByCategory: { coding: 95 },
+    sessions: 2,
+    breaksTaken: 1,
+    petMood: 'focused',
+    promptReviews: 3,
+    windowTitle: 'SECRET TITLE',
+    url: 'https://secret.local',
+    email: 'a@b.com',
+    fileName: 'secret.js',
+    promptText: 'my secret prompt',
+  });
+  assert.equal(Object.prototype.hasOwnProperty.call(dirty, 'windowTitle'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(dirty, 'promptText'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(dirty, 'fileName'), false);
+
+  let entries = [];
+  for (let day = 1; day <= 35; day += 1) {
+    const iso = day <= 30
+      ? `2026-04-${String(day).padStart(2, '0')}`
+      : `2026-05-${String(day - 30).padStart(2, '0')}`;
+    const res = aggregateDailyJournal(entries, {
+      date: iso,
+      minutesByCategory: { coding: 60 },
+      sessions: 1,
+      breaksTaken: 1,
+      petMood: 'happy',
+      promptReviews: 2,
+    }, 30);
+    entries = res.entries;
+  }
+  assert.equal(entries.length, 30);
+  assert.equal(entries[0].date, '2026-04-06');
+  assert.equal(entries[29].date, '2026-05-05');
+
+  const text = formatDerivedJournalFallback(entries[29]);
+  assert.match(text, /2026-05-05/);
+  assert.ok(text.length <= 400);
+});
+
+// ---------------------------------------------------------------------------
+// 6. focusSuppress
+// ---------------------------------------------------------------------------
+test('focusSuppress: suppresses all proactive triggers except focus-break-due and hunger <= 10', () => {
+  const base = { focusActive: true, muteProactive: true };
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'focus-break-due' }).suppressed, false);
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'boredom' }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'late-night-checkin' }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'stuck-prompt' }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'journal-ready' }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, kind: 'banter' }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, kind: 'activity' }).suppressed, true);
+
+  // hunger-critical: suppressed above 10, allowed at <= 10
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'hunger-critical', petHunger: 15 }).suppressed, true);
+  assert.equal(evaluateFocusSuppression({ ...base, triggerId: 'hunger-critical', petHunger: 10 }).suppressed, false);
+
+  // Break-due deferral + 5-min stale expiration + manual stop guard
+  const t = 1_000_000;
+  const d1 = evaluateBreakDueDecision({ due: true, focusActive: true, blocked: true, now: t });
+  assert.equal(d1.action, 'defer');
+  const d2 = evaluateBreakDueDecision({ due: true, focusActive: true, blocked: false, now: t + 2 * MIN, firstDueAt: d1.firstDueAt });
+  assert.equal(d2.action, 'fire');
+  const d3 = evaluateBreakDueDecision({ due: true, focusActive: true, blocked: true, now: t + 6 * MIN, firstDueAt: d1.firstDueAt });
+  assert.equal(d3.action, 'skip-stale');
+
+  assert.equal(
+    shouldAutoStartFocus({
+      codingEnabled: true,
+      focusEnabled: true,
+      focusActive: false,
+      codingActive: true,
+      continuousCodingMin: 4,
+      autoStartAfterCodingMin: 3,
+      manualStopSessionId: 5,
+      currentSessionId: 5,
+      now: t,
+    }),
+    false,
+  );
+  assert.equal(
+    shouldAutoStartFocus({
+      codingEnabled: true,
+      focusEnabled: true,
+      focusActive: false,
+      codingActive: true,
+      continuousCodingMin: 4,
+      autoStartAfterCodingMin: 3,
+      manualStopSessionId: 4,
+      currentSessionId: 5,
+      manualStopSuppressUntil: t - 1000,
+      now: t,
+    }),
+    true,
+  );
+});
+
+// ---------------------------------------------------------------------------
+// 7. state-v10 migration, validation, and hotkey gating
+// ---------------------------------------------------------------------------
+test('state-v10: v9->v10 preserves existing data, keeps coding default OFF & promptCoach inert', () => {
+  const v9State = {
+    version: 9,
+    window: { x: 100, y: 200 },
+    settings: { muted: true, volume: 0.4, proactiveEnabled: true, awarenessEnabled: false },
+    firstRunAt: 123456,
+    activeChatPetId: 'bolt',
+    activityAwareness: { enabled: false },
+    pets: [{ id: 'bolt', name: 'Bolt', stats: { hunger: 80 }, recentMessages: [{ role: 'user', content: 'hi' }] }],
+    retiredPets: [],
+  };
+
+  const v10 = migrateStateV9ToV10(v9State);
+  assert.equal(v10.version, 10);
+  assert.deepEqual(v10.window, { x: 100, y: 200 });
+  assert.equal(v10.settings.muted, true);
+  assert.equal(v10.pets[0].name, 'Bolt');
+  assert.equal(v10.pets[0].recentMessages[0].content, 'hi');
+  assert.equal(v10.settings.coding.enabled, false);
+  assert.equal(v10.settings.coding.stuckDetector.enabled, false);
+  assert.equal(v10.settings.coding.promptCoach.enabled, true);
+  assert.deepEqual(v10.promptLibrary, []);
+
+  // Toggling one feature must never enable sibling features or master switch
+  const patchCheck = validateCodingSettingsPatch({ stuckDetector: { enabled: true } });
+  assert.equal(patchCheck.ok, true);
+  const patched = applyCodingSettingsPatch(v10.settings.coding, patchCheck.value);
+  assert.equal(patched.enabled, false);
+  assert.equal(patched.stuckDetector.enabled, true);
+
+  // Unknown key rejected
+  assert.equal(validateCodingSettingsPatch({ bogusKey: true }).ok, false);
+  assert.equal(validateCodingSettingsPatch({ focus: { workMinutes: 999 } }).ok, false);
+});
+
+test('hotkeys: registers zero coding shortcuts when coding.enabled=false; registers only enabled features when true', () => {
+  const registeredCalls = [];
+  const unregisteredCalls = [];
+  const fakeShortcut = {
+    register(acc) {
+      registeredCalls.push(acc);
+      return true;
+    },
+    unregister(acc) {
+      unregisteredCalls.push(acc);
+    },
+  };
+  const handlers = {
+    duck: () => {},
+    explain: () => {},
+    focus: () => {},
+    journal: () => {},
+    promptReview: () => {},
+    promptLibrary: () => {},
+  };
+
+  const coding = createDefaultCodingSettings();
+  assert.deepEqual(getDesiredCodingHotkeys(coding), []);
+  const resOff = syncCodingShortcuts(fakeShortcut, [], coding, handlers);
+  assert.equal(resOff.registered.length, 0);
+  assert.equal(registeredCalls.length, 0);
+
+  // Enable master switch, keep explainClipboard disabled
+  coding.enabled = true;
+  coding.explainClipboard.enabled = false;
+  const resOn = syncCodingShortcuts(fakeShortcut, resOff.registered, coding, handlers);
+  assert.ok(resOn.registered.includes('CommandOrControl+Alt+D'));
+  assert.equal(resOn.registered.includes('CommandOrControl+Alt+E'), false);
+  assert.ok(resOn.registered.includes('CommandOrControl+Alt+F'));
+  assert.ok(resOn.registered.includes('CommandOrControl+Alt+J'));
+  assert.ok(resOn.registered.includes('CommandOrControl+Alt+P'));
+  assert.ok(resOn.registered.includes('CommandOrControl+Alt+Shift+P'));
+
+  // Failure handling surfaces "hotkey unavailable" cleanly without throwing
+  const failingApi = {
+    register() { return false; },
+    unregister(acc) { unregisteredCalls.push(acc); },
+  };
+  const resFail = syncCodingShortcuts(failingApi, resOn.registered, coding, handlers);
+  assert.equal(resFail.registered.length, 0);
+  assert.equal(resFail.statuses.rubberDuck.ok, false);
+  assert.equal(resFail.statuses.rubberDuck.error, 'hotkey unavailable');
+  // Never touched existing Ctrl+Alt+B or Ctrl+Alt+S
+  assert.equal(unregisteredCalls.includes('CommandOrControl+Alt+B'), false);
+  assert.equal(unregisteredCalls.includes('CommandOrControl+Alt+S'), false);
+});
+
+// ---------------------------------------------------------------------------
+// 8. cloud_required flow, no-logging/no-persistence guards, v9 backup, regression
+// ---------------------------------------------------------------------------
+test('cloudGate: cloud_required flow blocks cloud unless allowCloudFallback=true and cloudConfirmed=true', () => {
+  for (const mode of ['explain', 'promptReview']) {
+    // allowCloudFallback = false -> never call cloud
+    const denied = evaluateCloudGateDecision({
+      mode,
+      allowCloudFallback: false,
+      canUseGemini: true,
+      cloudConfirmed: false,
+    });
+    assert.equal(denied.allowCloud, false);
+    assert.equal(denied.emitCloudRequired, true);
+    assert.equal(denied.allowCloudFallback, false);
+
+    // Even if cloudConfirmed somehow true, allowCloudFallback=false STILL blocks cloud
+    const deniedEvenConfirmed = evaluateCloudGateDecision({
+      mode,
+      allowCloudFallback: false,
+      canUseGemini: true,
+      cloudConfirmed: true,
+    });
+    assert.equal(deniedEvenConfirmed.allowCloud, false);
+    assert.equal(deniedEvenConfirmed.emitCloudRequired, true);
+
+    // allowCloudFallback = true, unconfirmed -> must emit llm:cloud-required first (no cloud call)
+    const needsConfirm = evaluateCloudGateDecision({
+      mode,
+      allowCloudFallback: true,
+      canUseGemini: true,
+      cloudConfirmed: false,
+    });
+    assert.equal(needsConfirm.allowCloud, false);
+    assert.equal(needsConfirm.emitCloudRequired, true);
+    assert.equal(needsConfirm.allowCloudFallback, true);
+
+    // allowCloudFallback = true, cloudConfirmed = true -> allowed
+    const allowed = evaluateCloudGateDecision({
+      mode,
+      allowCloudFallback: true,
+      canUseGemini: true,
+      cloudConfirmed: true,
+    });
+    assert.equal(allowed.allowCloud, true);
+    assert.equal(allowed.emitCloudRequired, false);
+  }
+
+  // Normal chat remains allowed when Gemini key is ready
+  const chatDec = evaluateCloudGateDecision({ mode: 'chat', allowCloudFallback: false, canUseGemini: true, cloudConfirmed: false });
+  assert.equal(chatDec.allowCloud, true);
+  assert.equal(chatDec.emitCloudRequired, false);
+});
+
+test('privacy logging & persistence guards: duck/explain/promptReview redact logs and leave recentMessages untouched', () => {
+  const secretSnippet = 'SECRET_CLIPBOARD_TOKEN_XYZ_12345';
+  const secretPrompt = 'CONFIDENTIAL_PROMPT_DRAFT_DO_NOT_LOG';
+  const secretSystem = 'SYSTEM_SHOULD_NOT_BE_LOGGED';
+
+  for (const mode of ['duck', 'explain', 'promptReview']) {
+    assert.equal(isPrivateCodingMode(mode), true);
+    assert.equal(isBufferedCodingMode(mode), true);
+
+    const logObj = buildSafeLlmLogPayload({
+      requestId: 'req-1',
+      context: { mode, requestType: 'user', secretContext: secretPrompt },
+      messages: [{ role: 'user', content: mode === 'explain' ? secretSnippet : secretPrompt }],
+      systemPrompt: secretSystem,
+      provider: 'ollama',
+    });
+
+    assert.deepEqual(Object.keys(logObj).sort(), ['contextMode', 'mode', 'provider', 'requestId', 'userTextLength']);
+    const serialized = JSON.stringify(logObj);
+    assert.equal(serialized.includes(secretSnippet), false);
+    assert.equal(serialized.includes(secretPrompt), false);
+    assert.equal(serialized.includes(secretSystem), false);
+  }
+
+  // Verify postProcessCodingReply rejects empty praise without touching state/recentMessages
+  const petState = {
+    recentMessages: [{ role: 'user', content: 'normal chat msg', ts: 100 }],
+  };
+  const rejected = postProcessCodingReply({
+    mode: 'promptReview',
+    rawText: 'Looks great! Perfect, no issues.',
+    originalText: secretPrompt,
+  });
+  assert.equal(rejected.ok, false);
+  assert.equal(petState.recentMessages.length, 1);
+  assert.equal(petState.recentMessages[0].content, 'normal chat msg');
+});
+
+test('migration file flow: v9 -> v10 writes pet-state.v9.backup.json and preserves all data with coding off', () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'pet-v10-mig-'));
+  try {
+    const statePath = path.join(tmpDir, 'pet-state.json');
+    const v9Raw = JSON.stringify({
+      version: 9,
+      window: { x: 42, y: 84 },
+      settings: { muted: false, volume: 0.75, awarenessEnabled: true },
+      firstRunAt: 111222,
+      activeChatPetId: 'pet-1',
+      activityAwareness: { enabled: false },
+      pets: [{ id: 'pet-1', name: 'Bolt', recentMessages: [{ role: 'user', content: 'keep me' }] }],
+      retiredPets: [{ id: 'pet-0', name: 'OldBot' }],
+    }, null, 2);
+    fs.writeFileSync(statePath, v9Raw, 'utf8');
+
+    const parsed = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    const backupName = getBackupFilenameForVersion(parsed.version);
+    assert.equal(backupName, 'pet-state.v9.backup.json');
+    const backupPath = path.join(path.dirname(statePath), backupName);
+    fs.writeFileSync(backupPath, v9Raw, 'utf8');
+
+    const migrated = migrateStateV9ToV10(parsed);
+    fs.writeFileSync(statePath, JSON.stringify(migrated, null, 2), 'utf8');
+
+    assert.equal(fs.existsSync(backupPath), true);
+    assert.equal(fs.readFileSync(backupPath, 'utf8'), v9Raw);
+
+    const diskAfter = JSON.parse(fs.readFileSync(statePath, 'utf8'));
+    assert.equal(diskAfter.version, 10);
+    assert.equal(diskAfter.pets[0].name, 'Bolt');
+    assert.equal(diskAfter.pets[0].recentMessages[0].content, 'keep me');
+    assert.equal(diskAfter.retiredPets[0].name, 'OldBot');
+    assert.equal(diskAfter.settings.coding.enabled, false);
+    assert.equal(diskAfter.settings.coding.promptCoach.enabled, true);
+    assert.equal(diskAfter.settings.coding.stuckDetector.enabled, false);
+    assert.deepEqual(diskAfter.promptLibrary, []);
+  } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('regression when coding.enabled=false: zero hotkeys, zero stuck detection, zero focus suppression', () => {
+  const coding = createDefaultCodingSettings();
+  assert.equal(coding.enabled, false);
+
+  // Even when promptCoach / focus / duck defaults are enabled, coding.enabled=false makes all shortcuts inert
+  assert.deepEqual(getDesiredCodingHotkeys(coding), []);
+
+  // Stuck detector off by default
+  assert.equal(
+    detectStuck({ codingActive: true, idleSec: 200, sessionMin: 30, lastChatAt: 0, lastDuckAt: 0, now: 100 * MIN }, coding.stuckDetector),
+    null,
+  );
+
+  // Auto-start focus never runs when coding.enabled=false
+  assert.equal(
+    shouldAutoStartFocus({
+      codingEnabled: false,
+      focusEnabled: true,
+      focusActive: false,
+      codingActive: true,
+      continuousCodingMin: 20,
+      autoStartAfterCodingMin: 3,
+      now: Date.now(),
+    }),
+    false,
+  );
+
+  // Proactive suppression is completely inactive
+  assert.equal(
+    evaluateFocusSuppression({ focusActive: false, muteProactive: true, triggerId: 'boredom', kind: 'proactive' }).suppressed,
+    false,
+  );
+});

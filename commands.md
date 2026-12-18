@@ -59,3 +59,21 @@ All slash commands below are entered directly in the robot's chat input (`#chat-
 | Rapid back-and-forth strokes on robot | Pets that robot (`purr`, happy squint, mood boost). |
 | Right-click on robot | Opens context menu targeting that robot (`Talk to <name>`, `Put <name> to sleep` / `Wake <name> up`, `Remove <name>`, `Adopt another robot`, `Activity awareness`, settings). |
 | Activity bubble (`why?` / `×`) | `why?` shows event type, coarse category, and duration; `×` mutes that category until tomorrow. |
+
+---
+
+## Coding Helper (Opt-In, All Default OFF)
+
+Configure via Tray / Right-Click -> **Coding helper** -> **Coding helper settings...** or by typing `/coding` in chat. Global shortcuts below are registered **only** when `coding.enabled` and that feature's flag are both `true`.
+
+| Command / Shortcut | Action |
+| :--- | :--- |
+| `/coding` | Opens the Coding helper settings panel. |
+| `/review` | Enters Prompt review using clipboard preview (requires preview confirm). |
+| `/review <text>` | Enters Prompt review directly with `<text>` as the prompt draft. |
+| `Ctrl+Alt+D` | Toggles Rubber Duck mode (one clarifying question `<= 15` words; say `just tell me` to solve, `solved` / `got it` / `Esc` to exit). |
+| `Ctrl+Alt+E` | Explain clipboard (reads clipboard on hotkey -> shows preview `[Explain]` / `[Cancel]`; Ollama first, explicit confirm before Gemini cloud). |
+| `Ctrl+Alt+F` | Starts/stops a Focus Session (mutes chatter except 20-20-20 break-due prompt). |
+| `Ctrl+Alt+J` | Opens the copyable Daily Coding Journal (derived categories, durations, session/break/review counts only). |
+| `Ctrl+Alt+P` | Prompt Coach review (reads clipboard on hotkey -> preview `[Review]` / `[Cancel]`; supports `shorter`, `add examples`, `more specific`, `add format`, `add constraints`, `why`, `expand`, `compare`, `save`, `save as <title>`, `done`). |
+| `Ctrl+Alt+Shift+P` | Opens the Prompt Library picker (`Saved prompts are stored locally as plaintext — don't save secrets`). |

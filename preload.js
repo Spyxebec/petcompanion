@@ -101,6 +101,51 @@ contextBridge.exposeInMainWorld('petAPI', {
     ipcRenderer.on('pet:activity-settings', listener);
     return () => ipcRenderer.removeListener('pet:activity-settings', listener);
   },
+  // --- Coding helper IPC ---
+  startFocus: (cfg) => ipcRenderer.invoke('coding:start-focus', cfg),
+  stopFocus: () => ipcRenderer.invoke('coding:stop-focus'),
+  getFocusState: () => ipcRenderer.invoke('coding:get-focus-state'),
+  getCodingSettings: () => ipcRenderer.invoke('coding:get-settings'),
+  setCodingSettings: (patch) => ipcRenderer.invoke('coding:set-settings', patch),
+  startDuck: () => ipcRenderer.invoke('coding:start-duck'),
+  stopDuck: (opts) => ipcRenderer.invoke('coding:stop-duck', opts),
+  explainClipboard: (confirmed, snippetPreview, opts) =>
+    ipcRenderer.invoke('coding:explain-clipboard', { confirmed, snippetPreview, ...(opts && typeof opts === 'object' ? opts : {}) }),
+  getJournal: (date) => ipcRenderer.invoke('coding:get-journal', date),
+  copyJournal: (date) => ipcRenderer.invoke('coding:copy-journal', date),
+  startPromptReview: (source, draftText) =>
+    ipcRenderer.invoke('coding:start-prompt-review', { source, draftText }),
+  submitPromptReview: (promptText, expanded, opts) =>
+    ipcRenderer.invoke('coding:submit-prompt-review', { promptText, expanded: Boolean(expanded), ...(opts && typeof opts === 'object' ? opts : {}) }),
+  promptCoachFollowup: (keyword, currentPrompt, lastImproved, opts) =>
+    ipcRenderer.invoke('coding:prompt-coach-followup', { keyword, currentPrompt, lastImproved, ...(opts && typeof opts === 'object' ? opts : {}) }),
+  cancelCodingPreview: (mode) => ipcRenderer.invoke('coding:cancel-preview', mode),
+  savePromptToLibrary: (entry) => ipcRenderer.invoke('coding:save-prompt', entry),
+  listPromptLibrary: (query) => ipcRenderer.invoke('coding:list-prompts', query),
+  deletePromptFromLibrary: (id) => ipcRenderer.invoke('coding:delete-prompt', id),
+  getPromptCoachSettings: () => ipcRenderer.invoke('coding:get-prompt-coach-settings'),
+  setPromptCoachSettings: (patch) => ipcRenderer.invoke('coding:set-prompt-coach-settings', patch),
+  getLastCodingDecision: () => ipcRenderer.invoke('coding:get-last-decision'),
+  onCodingHotkey: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('coding:hotkey', listener);
+    return () => ipcRenderer.removeListener('coding:hotkey', listener);
+  },
+  onFocusState: (callback) => {
+    const listener = (_event, state) => callback(state);
+    ipcRenderer.on('coding:focus-state', listener);
+    return () => ipcRenderer.removeListener('coding:focus-state', listener);
+  },
+  onCodingSettings: (callback) => {
+    const listener = (_event, payload) => callback(payload);
+    ipcRenderer.on('coding:settings', listener);
+    return () => ipcRenderer.removeListener('coding:settings', listener);
+  },
+  onCodingPanel: (callback) => {
+    const listener = (_event, panel) => callback(panel);
+    ipcRenderer.on('coding:open-panel', listener);
+    return () => ipcRenderer.removeListener('coding:open-panel', listener);
+  },
 });
 
 contextBridge.exposeInMainWorld('petAI', {
@@ -128,5 +173,10 @@ contextBridge.exposeInMainWorld('petAI', {
     const listener = (_event, data) => callback(data);
     ipcRenderer.on('llm:error', listener);
     return () => ipcRenderer.removeListener('llm:error', listener);
+  },
+  onCloudRequired: (callback) => {
+    const listener = (_event, data) => callback(data);
+    ipcRenderer.on('llm:cloud-required', listener);
+    return () => ipcRenderer.removeListener('llm:cloud-required', listener);
   },
 });

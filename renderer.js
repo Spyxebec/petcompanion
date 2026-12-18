@@ -386,6 +386,50 @@ const adoptSwatchesEl = document.getElementById('adopt-swatches');
 const adoptSeedsEl = document.getElementById('adopt-seeds');
 const adoptCancelBtn = document.getElementById('adopt-cancel-btn');
 
+// Coding Helper DOM elements & UI state
+const focusRingEl = document.getElementById('focus-ring');
+const focusRingTrackEl = document.getElementById('focus-ring-track');
+const chatModeExitBtn = document.getElementById('chat-mode-exit');
+const codingPreviewBubble = document.getElementById('coding-preview-bubble');
+const codingPreviewTitleEl = document.getElementById('coding-preview-title');
+const codingPreviewSnippetEl = document.getElementById('coding-preview-snippet');
+const codingPreviewNoteEl = document.getElementById('coding-preview-note');
+const codingPreviewConfirmBtn = document.getElementById('coding-preview-confirm');
+const codingPreviewCancelBtn = document.getElementById('coding-preview-cancel');
+const codingPreviewTailEl = document.getElementById('coding-preview-tail');
+const codingSettingsModal = document.getElementById('coding-settings-modal');
+const journalPanelModal = document.getElementById('journal-panel');
+const promptLibraryModal = document.getElementById('prompt-library-modal');
+
+let chatMode = 'chat'; // 'chat' | 'duck' | 'explain' | 'promptReview'
+let ephemeralDuckHistory = [];
+let promptCoachExpandedNext = false;
+let duckAhaUntil = 0;
+let codingSettingsOpen = false;
+let journalPanelOpen = false;
+let promptLibraryOpen = false;
+let previewBubbleOpen = false;
+let codingSettingsCache = null;
+let codingHotkeyStatuses = {};
+let focusUiState = {
+  active: false,
+  startedAt: null,
+  workMinutes: 50,
+  breakMinutes: 10,
+  elapsedMs: 0,
+};
+let lastFocusDeg = -1;
+let lastFocusLeft = -1;
+let lastFocusTop = -1;
+let lastFocusSize = -1;
+let activeMainRequestId = null;
+let activeMainRequestKind = null; // 'explain' | 'promptReview'
+let pendingPreviewContext = null;
+
+function anyCodingModalOpen() {
+  return codingSettingsOpen || journalPanelOpen || promptLibraryOpen;
+}
+
 let adoptModalState = {
   open: false,
   baseHue: 32,
@@ -1084,6 +1128,10 @@ function updateMouseCapture() {
     chatOpen ||
       miniGame.open ||
       adoptModalState.open ||
+      codingSettingsOpen ||
+      journalPanelOpen ||
+      promptLibraryOpen ||
+      previewBubbleOpen ||
       anyPetHovered() ||
       proactiveHover ||
       activityHover ||
@@ -1330,6 +1378,13 @@ function stopTypewriter() {
     activeAbortController.abort();
     activeAbortController = null;
   }
+  if (activeMainRequestId) {
+    window.petAI?.abortChat?.(activeMainRequestId);
+    activeMainRequestId = null;
+    activeMainRequestKind = null;
+  }
+  const activePet = getActiveChatPet();
+  if (activePet) activePet.llmWaiting = false;
   replyGeneration += 1;
   isAwaitingReply = false;
   chatTypingEl.classList.remove('active');
@@ -1386,8 +1441,17 @@ async function getMockReply(userText, context, onToken, onDone) {
 }
 
 // Thin wrapper over window.petAI.streamChat(); keeps the getReply() seam unchanged
-function getReply(userText, context, { onToken, onDone, onError, signal } = {}) {
-  console.log('[getReply]', { userText, context });
+function getReply(userText, context, { onToken, onDone, onError, onCloudRequired, signal } = {}) {
+  if (['duck', 'explain', 'promptReview'].includes(context?.mode)) {
+    console.log('[getReply]', {
+      mode: context.mode,
+      userTextLength: typeof userText === 'string' ? userText.length : 0,
+      contextMode: context.mode,
+      provider: USE_MOCK_LLM ? 'mock' : 'ipc',
+    });
+  } else {
+    console.log('[getReply]', { userText, context });
+  }
 
   if (USE_MOCK_LLM) {
     return new Promise((resolve) => {
@@ -1429,6 +1493,7 @@ function getReply(userText, context, { onToken, onDone, onError, signal } = {}) 
       unsubToken();
       unsubDone();
       unsubError();
+      unsubCloud();
       signal?.removeEventListener('abort', handleAbort);
     };
 
@@ -1459,8 +1524,26 @@ function getReply(userText, context, { onToken, onDone, onError, signal } = {}) 
 
     const unsubDone = window.petAI.onDone((data) => {
       if (!data || data.requestId !== requestId) return;
-      if (onDone) onDone({ aborted: Boolean(data.aborted), fullText });
-      finish(fullText, { aborted: Boolean(data.aborted) });
+      const finalOut = data.postProcessed && typeof data.finalText === 'string'
+        ? data.finalText
+        : fullText;
+      if (onDone) {
+        onDone({
+          aborted: Boolean(data.aborted),
+          fullText: finalOut,
+          postProcessed: Boolean(data.postProcessed),
+          rejected: Boolean(data.rejected),
+          needsClarification: Boolean(data.needsClarification),
+          hasRewrite: Boolean(data.hasRewrite),
+          mode: data.mode || context?.mode || 'chat',
+        });
+      }
+      finish(finalOut, {
+        aborted: Boolean(data.aborted),
+        postProcessed: Boolean(data.postProcessed),
+        rejected: Boolean(data.rejected),
+        needsClarification: Boolean(data.needsClarification),
+      });
     });
 
     const unsubError = window.petAI.onError((data) => {
@@ -1469,6 +1552,14 @@ function getReply(userText, context, { onToken, onDone, onError, signal } = {}) 
       if (onError) onError(errMsg);
       finish(errMsg, { error: true });
     });
+
+    const unsubCloud = window.petAI.onCloudRequired
+      ? window.petAI.onCloudRequired((data) => {
+          if (!data || data.requestId !== requestId) return;
+          if (onCloudRequired) onCloudRequired(data);
+          finish('', { cloudRequired: true, ...data });
+        })
+      : () => {};
 
     window.petAI.streamChat({ requestId, context });
   });
@@ -1833,10 +1924,25 @@ async function triggerBanterSequence(banterEvent) {
 }
 
 async function triggerProactiveBubble(proactiveEvent) {
-  if (!proactiveEvent || !proactiveEvent.id || !proactiveEvent.prompt) return null;
+  if (!proactiveEvent || !proactiveEvent.id || (!proactiveEvent.prompt && !proactiveEvent.fixedText)) return null;
 
   const targetPet = getPetRuntimeById(proactiveEvent.petId) || getActiveChatPet();
   if (!targetPet) return null;
+
+  if (proactiveEvent.fixedText) {
+    if (proactiveEvent.id === 'focus-break-due') {
+      targetPet.manualSleep = false;
+      if (targetPet.current === 'sleep' || targetPet.current === 'idle' || targetPet.current === 'look') {
+        targetPet.returnState = 'idle';
+        setState(targetPet, 'react');
+      }
+      window.AudioManager?.play('proactive', { gainScale: 0.65 });
+    }
+    const fixedText = proactiveEvent.fixedText;
+    window.petAPI.logProactiveFired({ id: proactiveEvent.id, petId: targetPet.id, text: fixedText });
+    enqueueOrShowProactiveBubble({ id: proactiveEvent.id, petId: targetPet.id, text: fixedText });
+    return fixedText;
+  }
 
   const context = buildReplyContext({
     pet: targetPet,
@@ -1945,6 +2051,7 @@ function buildReplyContext(overrides = {}) {
     absenceHours: overrides.absenceHours || 0,
     skipDelay: Boolean(overrides.skipDelay),
     awareness: { ...currentAwareness, longFocus: longFocusActive },
+    mode: overrides.mode || 'chat',
     recentMessages: messagesWithEvent,
   };
 }
@@ -1952,6 +2059,10 @@ function buildReplyContext(overrides = {}) {
 async function runStreamingPetReply({ pet = getActiveChatPet(), userText, context, showTypingIndicator = true }) {
   isAwaitingReply = true;
   setSendButtonMode(true);
+
+  const mode = context?.mode || 'chat';
+  const isBuffered = ['duck', 'explain', 'journal', 'promptReview'].includes(mode);
+  const shouldPersist = !['duck', 'explain', 'promptReview'].includes(mode);
 
   const token = ++replyGeneration;
   const controller = new AbortController();
@@ -1967,6 +2078,7 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
   let streamEnded = false;
   let wasAborted = false;
   let hadError = false;
+  let wasRejected = false;
   let petMsgEl = null;
   let lastMsgListHeight = 0;
 
@@ -1986,9 +2098,13 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
       petMsgEl.textContent = finalText;
     }
 
-    if (finalText && !hadError && pet) {
-      pushRecentMessage(pet, 'pet', finalText);
-      syncStateToMain(pet);
+    if (finalText && !hadError && !wasRejected && pet) {
+      if (mode === 'duck') {
+        ephemeralDuckHistory.push({ role: 'assistant', content: finalText });
+      } else if (shouldPersist) {
+        pushRecentMessage(pet, 'pet', finalText);
+        syncStateToMain(pet);
+      }
     }
 
     if (activeAbortController === controller) {
@@ -2046,6 +2162,7 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
   await getReply(userText, context, {
     signal: controller.signal,
     onToken(chunk) {
+      if (isBuffered) return; // Never show unvalidated/over-cap tokens for coding modes
       if (token !== replyGeneration || !chatOpen) return;
       if (pet) pet.llmWaiting = false;
       const isFirstToken = !petMsgEl;
@@ -2058,12 +2175,22 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
         pumpTypewriter();
       }
     },
-    onDone({ aborted }) {
+    onDone({ aborted, finalText, fullText, postProcessed, rejected }) {
       if (pet) pet.llmWaiting = false;
       if (token !== replyGeneration || !chatOpen) return;
       chatTypingEl.classList.remove('active');
       streamEnded = true;
       wasAborted = Boolean(aborted);
+      wasRejected = Boolean(rejected);
+
+      if (isBuffered && postProcessed) {
+        streamBuffer = typeof finalText === 'string' ? finalText : fullText;
+        if (!wasAborted && streamBuffer) {
+          window.AudioManager?.play(wasRejected ? 'error' : 'reply', { gainScale: 0.75 });
+        }
+        finalizeStreamMessage();
+        return;
+      }
 
       if (wasAborted) {
         if (typewriterTimerId !== null) {
@@ -2102,6 +2229,65 @@ async function handleChatSubmit(userText) {
 
   recordInteraction(pet);
   chatInput.value = '';
+
+  // Slash command: /review [optional draft]
+  if (/^\/review(?:\s+([\s\S]*))?$/i.test(trimmed)) {
+    const match = trimmed.match(/^\/review(?:\s+([\s\S]*))?$/i);
+    const draft = (match?.[1] || '').trim();
+    if (draft) {
+      await beginPromptReviewDraftFlow(draft);
+    } else {
+      await beginClipboardPromptReviewPreview();
+    }
+    return;
+  }
+
+  // Slash command: /coding -> open Coding helper settings
+  if (/^\/coding$/i.test(trimmed)) {
+    await openCodingSettingsModal();
+    return;
+  }
+
+  // Rubber Duck mode turns (never persisted to pet.recentMessages)
+  if (chatMode === 'duck') {
+    if (/^(?:solved|got it)[.!]?$/i.test(trimmed)) {
+      appendMessageElement('user', trimmed);
+      await window.petAPI?.stopDuck?.({ solved: true });
+      duckAhaUntil = Date.now() + 1800;
+      window.AudioManager?.play('reply', { gainScale: 0.75 });
+      ephemeralDuckHistory = [];
+      chatMode = 'chat';
+      updateChatHeaderModeUI();
+      renderChatHistoryForPet(pet);
+      appendMessageElement('pet', 'Nice breakthrough — logged to your journal. Back to normal chat.');
+      return;
+    }
+
+    appendMessageElement('user', trimmed);
+    ephemeralDuckHistory.push({ role: 'user', content: trimmed });
+    if (ephemeralDuckHistory.length > 10) {
+      ephemeralDuckHistory = ephemeralDuckHistory.slice(-10);
+    }
+    const duckContext = buildReplyContext({
+      pet,
+      mode: 'duck',
+      syntheticEvent: null,
+    });
+    duckContext.recentMessages = ephemeralDuckHistory.slice();
+    await runStreamingPetReply({
+      pet,
+      userText: trimmed,
+      context: duckContext,
+      showTypingIndicator: true,
+    });
+    return;
+  }
+
+  // Prompt Review mode follow-up commands (never persisted to recentMessages; save only via explicit "save")
+  if (chatMode === 'promptReview') {
+    await handlePromptReviewFollowupInput(trimmed);
+    return;
+  }
 
   if (trimmed.toLowerCase() === '/forget me') {
     pet.facts = { userName: null, likes: [], notes: [] };
@@ -2323,6 +2509,12 @@ async function handleChatSubmit(userText) {
     return;
   }
 
+  if (chatMode === 'explain') {
+    window.petAPI?.cancelCodingPreview?.('explain');
+    chatMode = 'chat';
+    updateChatHeaderModeUI();
+  }
+
   pet.lastEngagedAt = Date.now();
   pet.stats.mood = Math.min(100, pet.stats.mood + 2);
   updateStatHeader();
@@ -2440,10 +2632,14 @@ async function openChat(targetPet = getActiveChatPet()) {
     }
   }
 
+  updateChatHeaderModeUI();
+
   if (pet.current !== 'react') {
     setState(pet, 'chat');
   }
-  renderChatHistoryForPet(pet, { skipPosition: true });
+  if (chatMode === 'chat') {
+    renderChatHistoryForPet(pet, { skipPosition: true });
+  }
   updateStatHeader();
 
   if (!wasOpen) {
@@ -2471,7 +2667,7 @@ async function openChat(targetPet = getActiveChatPet()) {
   }
   chatInput.focus({ preventScroll: true });
 
-  if (!pet.hasGreetedAbsence && pet.sessionAbsenceMs > CONFIG.absenceGreetingThresholdMs) {
+  if (chatMode === 'chat' && !pet.hasGreetedAbsence && pet.sessionAbsenceMs > CONFIG.absenceGreetingThresholdMs) {
     pet.hasGreetedAbsence = true;
     if (pet.sessionAbsenceMs > 8 * 3600000) {
       window.petAPI
@@ -2492,6 +2688,16 @@ async function closeChat() {
   if (!chatOpen) return;
 
   stopTypewriter();
+  if (chatMode === 'duck') {
+    window.petAPI?.stopDuck?.({ solved: false });
+    ephemeralDuckHistory = [];
+  }
+  if (chatMode === 'promptReview' || chatMode === 'explain') {
+    window.petAPI?.cancelCodingPreview?.(chatMode);
+  }
+  promptCoachExpandedNext = false;
+  chatMode = 'chat';
+  updateChatHeaderModeUI();
   chatOpen = false;
   const activePet = getActiveChatPet();
   if (activePet) {
@@ -2927,11 +3133,23 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
   const isHoverHighlighted = pet.hover && state !== 'sleep' && state !== 'carried';
   const groggy = wallNowMs < meetingGroggyUntil;
   const squashAmount = !reduced && pet.squashT > 0 ? Math.sin(pet.squashT * Math.PI) : 0;
+  const duckCelebrating = wallNowMs < duckAhaUntil;
+  const inCalmFocus = Boolean(
+    focusUiState.active &&
+    !duckCelebrating &&
+    state !== 'sleep' &&
+    state !== 'carried' &&
+    state !== 'chat' &&
+    state !== 'petted' &&
+    state !== 'eating'
+  );
 
   let eyeOpen = preset.eyeOpen;
   let eyeShape =
     state === 'sleep'
       ? 'closed'
+      : duckCelebrating
+        ? 'squint'
       : state === 'react'
         ? 'wide'
         : state === 'petted'
@@ -2956,6 +3174,11 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
 
   const lowStats = pet.stats.energy < 25 || pet.stats.mood < 30;
   let circuitGlow = preset.circuitGlow + (isHoverHighlighted ? 0.2 : 0);
+  if (inCalmFocus) {
+    circuitGlow *= 0.88;
+  } else if (duckCelebrating) {
+    circuitGlow = Math.max(circuitGlow, 1.35);
+  }
   let eyeBrightness = currentEyeBrightness * currentFullscreenDim;
 
   if (lowStats) {
@@ -3010,12 +3233,12 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
   }
 
   let trimPulseActive = 0;
-  if (!reduced && !lowStats) {
+  if (!reduced && !lowStats && !inCalmFocus) {
     const banterSync =
       runtimePets.length > 1 &&
       state !== 'sleep' &&
       isPetNearCompanion(pet, CONFIG.banterRadiusPx);
-    if (state === 'petted' || state === 'chat' || state === 'eating' || banterSync) {
+    if (state === 'petted' || state === 'chat' || state === 'eating' || banterSync || duckCelebrating) {
       trimPulseActive = 1;
     }
   }
@@ -3028,22 +3251,22 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
       ? (currentTimeInfo.bobFreqMult || 1) * (nearCompanion ? 0.75 : 1)
       : 1;
 
-  syncTargetsScratch.bobAmp = reduced ? 0 : bobCfg.amp;
-  syncTargetsScratch.bobFreq = bobCfg.freq * 1000 * bobFreqMult;
+  syncTargetsScratch.bobAmp = reduced ? 0 : (inCalmFocus ? 0.7 : bobCfg.amp);
+  syncTargetsScratch.bobFreq = bobCfg.freq * 1000 * (inCalmFocus ? 0.65 : bobFreqMult);
   syncTargetsScratch.bodyScaleX = preset.bodyScaleX + squashAmount * 0.1;
   syncTargetsScratch.bodyScaleY = preset.bodyScaleY - squashAmount * 0.12;
   syncTargetsScratch.tilt = reduced ? 0 : tilt;
   syncTargetsScratch.facing = pet.facing;
   syncTargetsScratch.eyeOpen = eyeOpen;
   syncTargetsScratch.eyeShape = eyeShape;
-  syncTargetsScratch.happySquint = state === 'petted' && eyeShape !== 'heart' ? 1 : 0;
+  syncTargetsScratch.happySquint = (state === 'petted' && eyeShape !== 'heart') || duckCelebrating ? 1 : 0;
   syncTargetsScratch.eyeLookX = eyeLookX;
   syncTargetsScratch.eyeLookY = eyeLookY;
   syncTargetsScratch.eyeHue = traitHueOffset;
   syncTargetsScratch.eyeBrightness = eyeBrightness;
   syncTargetsScratch.mouthOpen = mouthOpen;
   syncTargetsScratch.earPerk = Math.max(-1, Math.min(1, earPerk));
-  syncTargetsScratch.tailWag = reduced ? 0 : preset.tailWag;
+  syncTargetsScratch.tailWag = reduced ? 0 : (inCalmFocus ? 0.14 : preset.tailWag);
   syncTargetsScratch.circuitGlow =
     reduced || lowStats ? circuitGlow : circuitGlow * (0.94 + 0.06 * Math.sin(nowMs * 0.003));
   syncTargetsScratch.trimPulseActive = trimPulseActive;
@@ -3051,7 +3274,8 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
   syncTargetsScratch.footStride = state === 'walk' && !reduced ? 1 : 0;
   syncTargetsScratch.walkSpeed = pet.currentWalkSpeedPx || CONFIG.walkSpeed;
   syncTargetsScratch.squash = reduced ? 0 : preset.squash;
-  syncTargetsScratch.blush = preset.blush;
+  syncTargetsScratch.blush = duckCelebrating ? Math.max(preset.blush, 0.75) : preset.blush;
+  syncTargetsScratch.microMotionScale = reduced || inCalmFocus ? 0 : 1;
   syncTargetsScratch.reducedMotion = reduced;
 
   pet.model.setTargets(syncTargetsScratch);
@@ -3353,12 +3577,14 @@ function updatePetVisualDynamics(pet, dtMs) {
     pet.dragVelX = (pet.dragVelX || 0) * Math.exp(-12 * (dtMs / 1000));
   }
 
-  if (pet.current === 'idle' && !petSettings.reducedMotion) {
+  if (pet.current === 'idle' && !petSettings.reducedMotion && (!pet.model || pet.model.params.microMotionScale > 0.25)) {
     pet.earTwitchTimerMs -= dtMs;
     if (pet.earTwitchTimerMs <= 0) {
       pet.earTwitchUntil = Date.now() + 220;
       pet.earTwitchTimerMs = 4500 + Math.random() * 5500;
     }
+  } else if (pet.model && pet.model.params.microMotionScale <= 0.25) {
+    pet.earTwitchUntil = 0;
   }
 }
 
@@ -3715,6 +3941,10 @@ function animate(nowMs) {
   if (activeActivityBubble && activityBubble?.classList.contains('open')) {
     positionActivityBubble();
   }
+  if (previewBubbleOpen && codingPreviewBubble) {
+    positionCodingPreviewBubble({ force: false });
+  }
+  updateFocusRingVisual(wallNowMs);
 
   const frameCostMs = performance.now() - frameStartMs;
   diagFrameCount += 1;
@@ -4329,12 +4559,12 @@ function finalizeGestureOnMouseUp(triggerClick = true) {
 // Listen on document so drag/petting continues smoothly even if cursor temporarily outruns the moving window.
 // Throttled to one sample per rAF; coalesced events preserve smooth petting stroke reversals.
 document.addEventListener('pointermove', (event) => {
-  if (miniGame.open || adoptModalState.open) return;
+  if (miniGame.open || adoptModalState.open || anyCodingModalOpen()) return;
   pendingPointerEvent = event;
 });
 
 document.addEventListener('mouseup', () => {
-  if (miniGame.open || adoptModalState.open) return;
+  if (miniGame.open || adoptModalState.open || anyCodingModalOpen()) return;
   finalizeGestureOnMouseUp(true);
 });
 
@@ -4343,7 +4573,7 @@ document.addEventListener('mouseleave', () => {
   lastCursor = null;
   proactiveHover = false;
   snackHover = false;
-  if (!chatOpen && !miniGame.open && !adoptModalState.open) {
+  if (!chatOpen && !miniGame.open && !adoptModalState.open && !anyCodingModalOpen() && !previewBubbleOpen) {
     setHoverState(null);
     updateMouseCapture();
   } else {
@@ -4359,7 +4589,7 @@ window.addEventListener('blur', () => {
   lastCursor = null;
   proactiveHover = false;
   snackHover = false;
-  if (!chatOpen && !miniGame.open && !adoptModalState.open) {
+  if (!chatOpen && !miniGame.open && !adoptModalState.open && !anyCodingModalOpen() && !previewBubbleOpen) {
     setHoverState(null);
     updateMouseCapture();
   } else {
@@ -4370,6 +4600,22 @@ window.addEventListener('blur', () => {
 });
 
 document.addEventListener('mousedown', (event) => {
+  if (codingSettingsOpen) {
+    if (!codingSettingsModal?.contains(event.target)) closeCodingSettingsModal();
+    return;
+  }
+  if (journalPanelOpen) {
+    if (!journalPanelModal?.contains(event.target)) closeJournalPanel();
+    return;
+  }
+  if (promptLibraryOpen) {
+    if (!promptLibraryModal?.contains(event.target)) closePromptLibraryModal();
+    return;
+  }
+  if (previewBubbleOpen) {
+    if (!codingPreviewBubble?.contains(event.target)) cancelCodingPreviewUi();
+    return;
+  }
   if (adoptModalState.open) {
     if (!adoptModal.contains(event.target)) {
       closeAdoptModal();
@@ -4523,8 +4769,8 @@ chatSwapBtn.addEventListener('click', (event) => {
 });
 
 chatSendBtn.addEventListener('click', () => {
-  if (isAwaitingReply && activeAbortController) {
-    activeAbortController.abort();
+  if (isAwaitingReply && (activeAbortController || activeMainRequestId)) {
+    stopTypewriter();
   }
 });
 
@@ -4540,6 +4786,26 @@ chatInput.addEventListener('keydown', (event) => {
 });
 
 window.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && previewBubbleOpen) {
+    event.preventDefault();
+    cancelCodingPreviewUi();
+    return;
+  }
+  if (event.key === 'Escape' && promptLibraryOpen) {
+    event.preventDefault();
+    closePromptLibraryModal();
+    return;
+  }
+  if (event.key === 'Escape' && journalPanelOpen) {
+    event.preventDefault();
+    closeJournalPanel();
+    return;
+  }
+  if (event.key === 'Escape' && codingSettingsOpen) {
+    event.preventDefault();
+    closeCodingSettingsModal();
+    return;
+  }
   if (event.key === 'Escape' && adoptModalState.open) {
     event.preventDefault();
     closeAdoptModal();
@@ -4552,7 +4818,13 @@ window.addEventListener('keydown', (event) => {
   }
   if (event.key === 'Escape' && chatOpen) {
     event.preventDefault();
-    closeChat();
+    if (chatMode === 'duck' || chatMode === 'promptReview' || chatMode === 'explain') {
+      exitSpecialChatMode();
+      return;
+    }
+    if (!chatInput.value.trim()) {
+      closeChat();
+    }
   }
 });
 
@@ -4972,6 +5244,9 @@ setInterval(async () => {
   if (result?.banterEvent) {
     triggerBanterSequence(result.banterEvent);
   }
+  if (result?.codingFocusState) {
+    focusUiState = { ...focusUiState, ...result.codingFocusState };
+  }
 }, CONFIG.sessionTickMs);
 
 updateStatHeader();
@@ -5152,3 +5427,770 @@ document.addEventListener('keydown', (e) => {
     toggleDebugOverlay();
   }
 });
+
+// ---------------------------------------------------------------------------
+// Coding Helper UI: Focus ring, Duck mode, Explain clipboard, Journal, Prompt Coach
+// ---------------------------------------------------------------------------
+
+function updateFocusRingVisual(nowMs = Date.now()) {
+  if (!focusRingEl || !focusRingTrackEl) return;
+  if (!focusUiState.active || !focusUiState.startedAt || isWindowHidden) {
+    if (focusRingEl.classList.contains('active')) {
+      focusRingEl.classList.remove('active');
+    }
+    return;
+  }
+  const pet = getActiveChatPet();
+  if (!pet) return;
+
+  if (!focusRingEl.classList.contains('active')) {
+    focusRingEl.classList.add('active');
+  }
+
+  const head = getPetWorldAnchor(pet, 'anchorHead');
+  const ground = getPetWorldAnchor(pet, 'anchorGround');
+  const cx = (head.x + ground.x) / 2;
+  const cy = (head.y + ground.y) / 2;
+  const size = Math.round(Math.max(pet.width, Math.abs(ground.y - head.y)) + 16);
+  const left = Math.round(cx - size / 2);
+  const top = Math.round(cy - size / 2);
+
+  if (left !== lastFocusLeft || top !== lastFocusTop || size !== lastFocusSize) {
+    lastFocusLeft = left;
+    lastFocusTop = top;
+    lastFocusSize = size;
+    focusRingEl.style.left = `${left}px`;
+    focusRingEl.style.top = `${top}px`;
+    focusRingEl.style.width = `${size}px`;
+    focusRingEl.style.height = `${size}px`;
+  }
+
+  const totalMs = Math.max(60_000, (focusUiState.workMinutes || 50) * 60_000);
+  const elapsed = Math.max(0, nowMs - focusUiState.startedAt);
+  const deg = Math.min(360, Math.round(((elapsed / totalMs) * 360) * 2) / 2);
+  if (deg !== lastFocusDeg) {
+    lastFocusDeg = deg;
+    focusRingTrackEl.style.setProperty('--focus-deg', `${deg}deg`);
+  }
+}
+
+function positionCodingPreviewBubble({ force = true } = {}) {
+  if (!previewBubbleOpen || !codingPreviewBubble || !codingPreviewTailEl) return;
+  positionBubbleElement(codingPreviewBubble, codingPreviewTailEl, getActiveChatPet(), {
+    fallbackWidth: 268,
+    fallbackHeight: 112,
+    gap: 12,
+    minTailOffset: 16,
+    maxWidthOverride: 274,
+    force,
+  });
+}
+
+function updateChatHeaderModeUI() {
+  const pet = getActiveChatPet();
+  const petName = pet?.name || 'Cybercat';
+  if (chatMode === 'duck') {
+    chatTitleEl.textContent = 'Duck mode (Esc or "solved")';
+    chatModeExitBtn?.classList.add('visible');
+    chatInput.maxLength = 600;
+    chatInput.placeholder = 'Talk through the bug ("solved" exits, "just tell me" solves)...';
+  } else if (chatMode === 'promptReview') {
+    chatTitleEl.textContent = 'Prompt review (Esc or "done")';
+    chatModeExitBtn?.classList.add('visible');
+    chatInput.maxLength = 2000;
+    chatInput.placeholder = 'shorter · add examples · more specific · why · save · compare · expand · done';
+  } else if (chatMode === 'explain') {
+    chatTitleEl.textContent = 'Explain snippet (Esc to exit)';
+    chatModeExitBtn?.classList.add('visible');
+    chatInput.maxLength = 240;
+    chatInput.placeholder = 'Say something...';
+  } else {
+    chatTitleEl.textContent = `Talking to: ${petName}`;
+    chatModeExitBtn?.classList.remove('visible');
+    chatInput.maxLength = 240;
+    chatInput.placeholder = 'Say something...';
+  }
+}
+
+function exitSpecialChatMode() {
+  stopTypewriter();
+  if (chatMode === 'duck') {
+    window.petAPI?.stopDuck?.({ solved: false });
+    ephemeralDuckHistory = [];
+  } else if (chatMode === 'promptReview' || chatMode === 'explain') {
+    window.petAPI?.cancelCodingPreview?.(chatMode);
+  }
+  promptCoachExpandedNext = false;
+  chatMode = 'chat';
+  updateChatHeaderModeUI();
+  const pet = getActiveChatPet();
+  if (pet) {
+    renderChatHistoryForPet(pet);
+  }
+  chatInput.focus({ preventScroll: true });
+}
+
+chatModeExitBtn?.addEventListener('click', () => {
+  exitSpecialChatMode();
+});
+
+function hideCodingPreviewBubble() {
+  previewBubbleOpen = false;
+  codingPreviewBubble?.classList.remove('open');
+  pendingPreviewContext = null;
+  updateMouseCapture();
+}
+
+function cancelCodingPreviewUi() {
+  const mode = pendingPreviewContext?.mode;
+  hideCodingPreviewBubble();
+  if (mode) {
+    window.petAPI?.cancelCodingPreview?.(mode);
+  }
+}
+
+function showCodingPreviewBubble({ title, snippetText, noteText = '', confirmLabel = 'Confirm', cancelLabel = 'Cancel', showConfirm = true, context = null }) {
+  if (!codingPreviewBubble) return;
+  pendingPreviewContext = context;
+  codingPreviewTitleEl.textContent = title || 'Preview';
+  if (snippetText) {
+    codingPreviewSnippetEl.textContent = snippetText;
+    codingPreviewSnippetEl.style.display = 'block';
+  } else {
+    codingPreviewSnippetEl.textContent = '';
+    codingPreviewSnippetEl.style.display = 'none';
+  }
+  if (noteText) {
+    codingPreviewNoteEl.textContent = noteText;
+    codingPreviewNoteEl.style.display = 'block';
+  } else {
+    codingPreviewNoteEl.textContent = '';
+    codingPreviewNoteEl.style.display = 'none';
+  }
+  codingPreviewConfirmBtn.textContent = confirmLabel;
+  codingPreviewConfirmBtn.style.display = showConfirm ? 'inline-flex' : 'none';
+  codingPreviewCancelBtn.textContent = cancelLabel;
+  previewBubbleOpen = true;
+  codingPreviewBubble.classList.add('open');
+  updateMouseCapture();
+  positionCodingPreviewBubble({ force: true });
+}
+
+codingPreviewCancelBtn?.addEventListener('click', () => {
+  cancelCodingPreviewUi();
+});
+
+function appendNonPersistedSystemNote(text) {
+  const el = appendMessageElement('pet', text);
+  return el;
+}
+
+function appendCompareCard(beforeText, afterText) {
+  const el = document.createElement('div');
+  el.className = 'chat-msg pet compare-card';
+  el.textContent = `Before:\n${beforeText}\n\nAfter:\n${afterText}`;
+  chatMessagesEl.appendChild(el);
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  if (chatOpen) positionChatBubble();
+  return el;
+}
+
+function getSafePetCtxForCoding() {
+  const pet = getActiveChatPet();
+  return {
+    petId: pet?.id || 'pet-1',
+    petName: pet?.name || 'Cybercat',
+    traits: pet?.traits || {},
+  };
+}
+
+function startWaitingForMainCodingRequest(requestId, mode) {
+  const pet = getActiveChatPet();
+  activeMainRequestId = requestId;
+  activeMainRequestKind = mode;
+  isAwaitingReply = true;
+  setSendButtonMode(true);
+  if (pet) pet.llmWaiting = true;
+  chatTypingEl.classList.add('active');
+  chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+}
+
+function finishWaitingForMainCodingRequest() {
+  const pet = getActiveChatPet();
+  if (pet) pet.llmWaiting = false;
+  activeMainRequestId = null;
+  activeMainRequestKind = null;
+  isAwaitingReply = false;
+  setSendButtonMode(false);
+  chatTypingEl.classList.remove('active');
+}
+
+// Listen for completion/error/cloud-required of main-dispatched explain & promptReview calls
+window.petAI?.onDone?.((data) => {
+  if (!data || !activeMainRequestId || data.requestId !== activeMainRequestId) return;
+  const kind = activeMainRequestKind;
+  finishWaitingForMainCodingRequest();
+  if (data.aborted || !chatOpen) return;
+
+  const text = typeof data.finalText === 'string' && data.finalText.trim()
+    ? data.finalText.trim()
+    : 'Done.';
+  appendMessageElement('pet', text);
+  if (data.rejected) {
+    window.AudioManager?.play('error');
+  } else if (kind === 'explain' || kind === 'promptReview') {
+    window.AudioManager?.play('reply', { gainScale: 0.75 });
+  }
+});
+
+window.petAI?.onError?.((data) => {
+  if (!data || !activeMainRequestId || data.requestId !== activeMainRequestId) return;
+  finishWaitingForMainCodingRequest();
+  if (!chatOpen) return;
+  window.AudioManager?.play('error');
+  appendMessageElement('pet', data.message || 'Request failed.');
+});
+
+window.petAI?.onCloudRequired?.((data) => {
+  if (!data) return;
+  // Handled when request matches activeMainRequestId (explain / promptReview)
+  if (!activeMainRequestId || data.requestId !== activeMainRequestId) return;
+  const mode = data.mode || activeMainRequestKind || 'explain';
+  finishWaitingForMainCodingRequest();
+
+  if (!data.allowCloudFallback) {
+    window.AudioManager?.play('error');
+    const msg = 'Ollama unavailable; cloud is off for this feature.';
+    if (chatOpen) {
+      appendMessageElement('pet', msg);
+    } else {
+      showCodingPreviewBubble({
+        title: mode === 'promptReview' ? 'Prompt coach' : 'Explain clipboard',
+        noteText: msg,
+        showConfirm: false,
+        cancelLabel: 'Close',
+        context: { mode, type: 'offline' },
+      });
+    }
+    window.petAPI?.cancelCodingPreview?.(mode);
+    return;
+  }
+
+  const label = mode === 'promptReview' ? 'prompt' : 'clipboard snippet';
+  showCodingPreviewBubble({
+    title: 'Cloud confirmation required',
+    noteText: `Ollama unavailable. Send ${label} to Gemini cloud?`,
+    confirmLabel: 'Send to cloud',
+    cancelLabel: 'Cancel',
+    showConfirm: true,
+    context: {
+      mode,
+      type: 'cloud',
+      retryFollowupKeyword: pendingPreviewContext?.retryFollowupKeyword || null,
+    },
+  });
+});
+
+codingPreviewConfirmBtn?.addEventListener('click', async () => {
+  const ctx = pendingPreviewContext;
+  if (!ctx) {
+    hideCodingPreviewBubble();
+    return;
+  }
+  hideCodingPreviewBubble();
+  const pet = getActiveChatPet();
+  const reqId = `c-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+
+  if (ctx.mode === 'explain') {
+    chatMode = 'explain';
+    if (!chatOpen) await openChat(pet);
+    updateChatHeaderModeUI();
+    chatMessagesEl.replaceChildren();
+    appendNonPersistedSystemNote(ctx.type === 'cloud' ? 'Sending snippet to Gemini cloud...' : 'Explaining clipboard snippet...');
+    startWaitingForMainCodingRequest(reqId, 'explain');
+    const res = await window.petAPI.explainClipboard(true, undefined, {
+      requestId: reqId,
+      cloudConfirmed: ctx.type === 'cloud',
+      petContext: getSafePetCtxForCoding(),
+    });
+    if (!res?.ok) {
+      finishWaitingForMainCodingRequest();
+      appendMessageElement('pet', res?.error || 'Could not read clipboard.');
+    }
+    return;
+  }
+
+  if (ctx.mode === 'promptReview') {
+    const cloudConfirmed = ctx.type === 'cloud';
+    const expandedFlag = promptCoachExpandedNext;
+    promptCoachExpandedNext = false;
+
+    chatMode = 'promptReview';
+    if (!chatOpen) await openChat(pet);
+    updateChatHeaderModeUI();
+    if (!cloudConfirmed && !ctx.retryFollowupKeyword) {
+      chatMessagesEl.replaceChildren();
+      appendNonPersistedSystemNote('Reviewing prompt draft...');
+    }
+    startWaitingForMainCodingRequest(reqId, 'promptReview');
+
+    let res;
+    if (cloudConfirmed && ctx.retryFollowupKeyword) {
+      res = await window.petAPI.promptCoachFollowup(ctx.retryFollowupKeyword, null, null, {
+        requestId: reqId,
+        expanded: expandedFlag,
+        cloudConfirmed: true,
+        petContext: getSafePetCtxForCoding(),
+      });
+    } else {
+      res = await window.petAPI.submitPromptReview(ctx.draftText || null, expandedFlag, {
+        requestId: reqId,
+        cloudConfirmed,
+        petContext: getSafePetCtxForCoding(),
+      });
+    }
+    if (!res?.ok) {
+      finishWaitingForMainCodingRequest();
+      appendMessageElement('pet', res?.error || 'Prompt review failed.');
+    }
+  }
+});
+
+async function beginClipboardPromptReviewPreview() {
+  const res = await window.petAPI?.startPromptReview?.('clipboard');
+  if (!res?.ok) {
+    if (chatOpen) {
+      appendMessageElement('pet', res?.error || 'Enable Prompt Coach in Coding helper settings first.');
+    } else {
+      showCodingPreviewBubble({
+        title: 'Prompt review',
+        noteText: res?.error || 'Clipboard is empty.',
+        showConfirm: false,
+        cancelLabel: 'Close',
+        context: { mode: 'promptReview', type: 'offline' },
+      });
+    }
+    return;
+  }
+  showCodingPreviewBubble({
+    title: 'Review clipboard prompt?',
+    snippetText: res.preview,
+    noteText: 'Runs locally via Ollama first. Never saved unless you type "save".',
+    confirmLabel: 'Review',
+    cancelLabel: 'Cancel',
+    showConfirm: true,
+    context: { mode: 'promptReview', type: 'preview' },
+  });
+}
+
+async function beginPromptReviewDraftFlow(draftText) {
+  const res = await window.petAPI?.startPromptReview?.('draft', draftText);
+  if (!res?.ok) {
+    appendMessageElement('pet', res?.error || 'Prompt Coach is disabled in Coding helper settings.');
+    return;
+  }
+  chatMode = 'promptReview';
+  updateChatHeaderModeUI();
+  chatMessagesEl.replaceChildren();
+  appendNonPersistedSystemNote(`Reviewing draft: ${res.preview}${draftText.length > 80 ? '...' : ''}`);
+
+  const expandedFlag = promptCoachExpandedNext;
+  promptCoachExpandedNext = false;
+  const reqId = `prv-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  startWaitingForMainCodingRequest(reqId, 'promptReview');
+  const sub = await window.petAPI.submitPromptReview(draftText, expandedFlag, {
+    requestId: reqId,
+    cloudConfirmed: false,
+    petContext: getSafePetCtxForCoding(),
+  });
+  if (!sub?.ok) {
+    finishWaitingForMainCodingRequest();
+    appendMessageElement('pet', sub?.error || 'Could not start review.');
+  }
+}
+
+async function handlePromptReviewFollowupInput(trimmed) {
+  const reqId = `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+  const expandedFlag = promptCoachExpandedNext;
+
+  const res = await window.petAPI.promptCoachFollowup(trimmed, null, null, {
+    requestId: reqId,
+    expanded: expandedFlag,
+    cloudConfirmed: false,
+    petContext: getSafePetCtxForCoding(),
+  });
+
+  if (!res) {
+    appendMessageElement('pet', 'Prompt coach is unavailable.');
+    return;
+  }
+  if (res.action === 'exit') {
+    exitSpecialChatMode();
+    return;
+  }
+  if (!res.ok) {
+    window.AudioManager?.play('error');
+    appendMessageElement('pet', res.error || 'Could not process follow-up.');
+    return;
+  }
+
+  appendMessageElement('user', trimmed);
+  if (res.action === 'expand') {
+    promptCoachExpandedNext = true;
+    appendMessageElement('pet', res.message || 'Expanded length unlocked for the next reply.');
+    return;
+  }
+  if (res.action === 'compare') {
+    appendCompareCard(res.before, res.after);
+    return;
+  }
+  if (res.action === 'save') {
+    window.AudioManager?.play('blip', { gainScale: 0.55 });
+    appendMessageElement('pet', res.message || 'Saved.');
+    return;
+  }
+
+  // LLM rewrite / why / clarification request queued
+  promptCoachExpandedNext = false;
+  pendingPreviewContext = { retryFollowupKeyword: trimmed };
+  startWaitingForMainCodingRequest(res.requestId || reqId, 'promptReview');
+}
+
+async function enterRubberDuckMode() {
+  const check = await window.petAPI?.startDuck?.();
+  if (check && !check.ok) {
+    showCodingPreviewBubble({
+      title: 'Rubber Duck',
+      noteText: check.error || 'Enable Coding helper in tray first.',
+      showConfirm: false,
+      cancelLabel: 'Close',
+      context: { mode: 'duck', type: 'offline' },
+    });
+    return;
+  }
+  ephemeralDuckHistory = [];
+  chatMode = 'duck';
+  if (!chatOpen) {
+    await openChat();
+  }
+  updateChatHeaderModeUI();
+  chatMessagesEl.replaceChildren();
+  appendNonPersistedSystemNote('Rubber duck mode ready. Walk me through what should happen vs what happens.');
+  chatInput.focus({ preventScroll: true });
+}
+
+// --- Coding Helper Settings Modal ---
+function renderCodingSettingsModal(data) {
+  if (!data?.coding) return;
+  const c = data.coding;
+  codingSettingsCache = c;
+  codingHotkeyStatuses = data.hotkeyStatuses || {};
+
+  document.getElementById('coding-opt-master').checked = Boolean(c.enabled);
+  document.getElementById('coding-opt-duck').checked = Boolean(c.rubberDuck?.enabled);
+  document.getElementById('coding-opt-focus').checked = Boolean(c.focus?.enabled);
+  document.getElementById('coding-focus-work').value = c.focus?.workMinutes ?? 50;
+  document.getElementById('coding-focus-break').value = c.focus?.breakMinutes ?? 10;
+  document.getElementById('coding-focus-mute').checked = c.focus?.muteProactive !== false;
+  document.getElementById('coding-opt-explain').checked = Boolean(c.explainClipboard?.enabled);
+  document.getElementById('coding-explain-cloud').checked = Boolean(c.explainClipboard?.allowCloudFallback);
+  document.getElementById('coding-opt-journal').checked = Boolean(c.journal?.enabled);
+  document.getElementById('coding-opt-coach').checked = Boolean(c.promptCoach?.enabled);
+  document.getElementById('coding-coach-cloud').checked = Boolean(c.promptCoach?.allowCloudFallback);
+  document.getElementById('coding-opt-stuck').checked = Boolean(c.stuckDetector?.enabled);
+
+  const badgeMap = {
+    rubberDuck: c.rubberDuck?.hotkey || 'Ctrl+Alt+D',
+    focus: c.focus?.hotkey || 'Ctrl+Alt+F',
+    explainClipboard: c.explainClipboard?.hotkey || 'Ctrl+Alt+E',
+    journal: c.journal?.hotkey || 'Ctrl+Alt+J',
+    promptCoach: c.promptCoach?.hotkey || 'Ctrl+Alt+P',
+    promptCoachLibrary: c.promptCoach?.libraryHotkey || 'Ctrl+Alt+Shift+P',
+  };
+  for (const [key, defaultText] of Object.entries(badgeMap)) {
+    const badge = document.getElementById(`hotkey-status-${key}`);
+    if (!badge) continue;
+    const st = codingHotkeyStatuses[key];
+    if (c.enabled && st && st.ok === false) {
+      badge.textContent = `${defaultText} (hotkey unavailable)`;
+      badge.classList.add('unavailable');
+    } else {
+      badge.textContent = defaultText;
+      badge.classList.remove('unavailable');
+    }
+  }
+}
+
+async function openCodingSettingsModal() {
+  if (!codingSettingsModal) return;
+  closeJournalPanel();
+  closePromptLibraryModal();
+  const data = await window.petAPI?.getCodingSettings?.();
+  if (data?.ok) renderCodingSettingsModal(data);
+  codingSettingsOpen = true;
+  codingSettingsModal.classList.add('open');
+  updateMouseCapture();
+}
+
+function closeCodingSettingsModal() {
+  if (!codingSettingsOpen) return;
+  codingSettingsOpen = false;
+  codingSettingsModal?.classList.remove('open');
+  updateMouseCapture();
+}
+
+async function applyCodingPatchFromUI(patch) {
+  const res = await window.petAPI?.setCodingSettings?.(patch);
+  if (res?.ok) {
+    renderCodingSettingsModal({ coding: res.settings, hotkeyStatuses: res.hotkeyStatuses });
+  }
+}
+
+document.getElementById('coding-settings-close')?.addEventListener('click', closeCodingSettingsModal);
+document.getElementById('coding-settings-done')?.addEventListener('click', closeCodingSettingsModal);
+document.getElementById('coding-opt-master')?.addEventListener('change', (e) => applyCodingPatchFromUI({ enabled: Boolean(e.target.checked) }));
+document.getElementById('coding-opt-duck')?.addEventListener('change', (e) => applyCodingPatchFromUI({ rubberDuck: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-opt-focus')?.addEventListener('change', (e) => applyCodingPatchFromUI({ focus: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-focus-work')?.addEventListener('change', (e) => {
+  const val = Math.max(5, Math.min(180, Math.round(Number(e.target.value) || 50)));
+  applyCodingPatchFromUI({ focus: { workMinutes: val } });
+});
+document.getElementById('coding-focus-break')?.addEventListener('change', (e) => {
+  const val = Math.max(1, Math.min(60, Math.round(Number(e.target.value) || 10)));
+  applyCodingPatchFromUI({ focus: { breakMinutes: val } });
+});
+document.getElementById('coding-focus-mute')?.addEventListener('change', (e) => applyCodingPatchFromUI({ focus: { muteProactive: Boolean(e.target.checked) } }));
+document.getElementById('coding-opt-explain')?.addEventListener('change', (e) => applyCodingPatchFromUI({ explainClipboard: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-explain-cloud')?.addEventListener('change', (e) => applyCodingPatchFromUI({ explainClipboard: { allowCloudFallback: Boolean(e.target.checked) } }));
+document.getElementById('coding-opt-journal')?.addEventListener('change', (e) => applyCodingPatchFromUI({ journal: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-opt-coach')?.addEventListener('change', (e) => applyCodingPatchFromUI({ promptCoach: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-coach-cloud')?.addEventListener('change', (e) => applyCodingPatchFromUI({ promptCoach: { allowCloudFallback: Boolean(e.target.checked) } }));
+document.getElementById('coding-opt-stuck')?.addEventListener('change', (e) => applyCodingPatchFromUI({ stuckDetector: { enabled: Boolean(e.target.checked) } }));
+document.getElementById('coding-open-journal-btn')?.addEventListener('click', () => openJournalPanel());
+document.getElementById('coding-open-library-btn')?.addEventListener('click', () => openPromptLibraryModal());
+
+// --- Daily Journal Panel ---
+async function openJournalPanel() {
+  if (!journalPanelModal) return;
+  closeCodingSettingsModal();
+  closePromptLibraryModal();
+  const data = await window.petAPI?.getJournal?.();
+  const entry = data?.entry || {};
+  document.getElementById('journal-panel-title').textContent = `Daily Journal — ${entry.date || 'Today'}`;
+  const grid = document.getElementById('journal-metrics-grid');
+  const cats = entry.minutesByCategory || {};
+  const stats = [
+    ['Coding time', `${cats.coding || 0}m`],
+    ['Sessions', `${entry.sessions || 0}`],
+    ['Breaks', `${entry.breaksTaken || 0}`],
+    ['Prompt reviews', `${entry.promptReviews || 0}`],
+    ['Duck breakthroughs', `${entry.duckAhaCount || 0}`],
+    ['Pet mood', `${entry.petMood || 'steady'}`],
+  ];
+  grid.replaceChildren(...stats.map(([k, v]) => {
+    const box = document.createElement('div');
+    box.className = 'journal-stat';
+    box.textContent = `${k}: ${v}`;
+    return box;
+  }));
+  document.getElementById('journal-summary-box').textContent = data?.fallbackText || '';
+  document.getElementById('journal-copy-btn').textContent = 'Copy summary';
+  journalPanelOpen = true;
+  journalPanelModal.classList.add('open');
+  updateMouseCapture();
+}
+
+function closeJournalPanel() {
+  if (!journalPanelOpen) return;
+  journalPanelOpen = false;
+  journalPanelModal?.classList.remove('open');
+  updateMouseCapture();
+}
+
+document.getElementById('journal-panel-close')?.addEventListener('click', closeJournalPanel);
+document.getElementById('journal-close-btn')?.addEventListener('click', closeJournalPanel);
+document.getElementById('journal-copy-btn')?.addEventListener('click', async () => {
+  const res = await window.petAPI?.copyJournal?.();
+  if (res?.ok) {
+    window.AudioManager?.play('blip', { gainScale: 0.55 });
+    document.getElementById('journal-copy-btn').textContent = 'Copied!';
+  }
+});
+
+// --- Prompt Library Picker ---
+async function renderPromptLibraryList(query = '') {
+  const listEl = document.getElementById('prompt-lib-list');
+  if (!listEl) return;
+  const res = await window.petAPI?.listPromptLibrary?.(query);
+  const items = res?.items || [];
+  if (items.length === 0) {
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'coding-feature-sub';
+    emptyEl.textContent = query ? 'No matching saved prompts.' : 'No saved prompts yet. Type "save" after any prompt review.';
+    listEl.replaceChildren(emptyEl);
+    return;
+  }
+
+  const els = items.map((item) => {
+    const card = document.createElement('div');
+    card.className = 'coding-lib-item';
+
+    const top = document.createElement('div');
+    top.className = 'coding-lib-item-top';
+    const titleSpan = document.createElement('span');
+    titleSpan.textContent = item.title || 'Saved prompt';
+    top.appendChild(titleSpan);
+
+    const actions = document.createElement('div');
+    actions.style.display = 'flex';
+    actions.style.gap = '4px';
+
+    const loadBtn = document.createElement('button');
+    loadBtn.type = 'button';
+    loadBtn.className = 'coding-btn-sm primary';
+    loadBtn.textContent = 'Use';
+    loadBtn.addEventListener('click', async () => {
+      closePromptLibraryModal();
+      chatMode = 'promptReview';
+      if (!chatOpen) await openChat();
+      updateChatHeaderModeUI();
+      chatMessagesEl.replaceChildren();
+      appendNonPersistedSystemNote('Loaded saved prompt into draft. Type /review or edit below.');
+      chatInput.value = `/review ${item.body}`;
+      chatInput.focus({ preventScroll: true });
+    });
+
+    const delBtn = document.createElement('button');
+    delBtn.type = 'button';
+    delBtn.className = 'coding-btn-sm';
+    delBtn.textContent = 'Delete';
+    delBtn.addEventListener('click', async () => {
+      await window.petAPI?.deletePromptFromLibrary?.(item.id);
+      await renderPromptLibraryList(document.getElementById('prompt-lib-search')?.value || '');
+    });
+
+    actions.appendChild(loadBtn);
+    actions.appendChild(delBtn);
+    top.appendChild(actions);
+
+    const preview = document.createElement('div');
+    preview.className = 'coding-feature-sub';
+    preview.textContent = item.body.length > 95 ? `${item.body.slice(0, 92)}...` : item.body;
+
+    card.appendChild(top);
+    card.appendChild(preview);
+    return card;
+  });
+  listEl.replaceChildren(...els);
+}
+
+async function openPromptLibraryModal() {
+  if (!promptLibraryModal) return;
+  closeCodingSettingsModal();
+  closeJournalPanel();
+  const searchEl = document.getElementById('prompt-lib-search');
+  if (searchEl) searchEl.value = '';
+  await renderPromptLibraryList('');
+  promptLibraryOpen = true;
+  promptLibraryModal.classList.add('open');
+  updateMouseCapture();
+  searchEl?.focus({ preventScroll: true });
+}
+
+function closePromptLibraryModal() {
+  if (!promptLibraryOpen) return;
+  promptLibraryOpen = false;
+  promptLibraryModal?.classList.remove('open');
+  updateMouseCapture();
+}
+
+document.getElementById('prompt-lib-close')?.addEventListener('click', closePromptLibraryModal);
+document.getElementById('prompt-lib-cancel')?.addEventListener('click', closePromptLibraryModal);
+document.getElementById('prompt-lib-search')?.addEventListener('input', (e) => {
+  renderPromptLibraryList(e.target.value || '');
+});
+
+// --- Main -> Renderer Coding Helper event subscriptions ---
+window.petAPI?.onFocusState?.((st) => {
+  if (st && typeof st === 'object') {
+    focusUiState = { ...focusUiState, ...st };
+  }
+});
+
+window.petAPI?.onCodingSettings?.((payload) => {
+  if (codingSettingsOpen && payload) {
+    renderCodingSettingsModal(payload);
+  }
+});
+
+window.petAPI?.onCodingPanel?.((panel) => {
+  if (panel === 'settings') openCodingSettingsModal();
+  else if (panel === 'journal') openJournalPanel();
+  else if (panel === 'library') openPromptLibraryModal();
+});
+
+window.petAPI?.onCodingHotkey?.(async (payload) => {
+  if (!payload || !payload.action) return;
+  if (payload.action === 'duck') {
+    await enterRubberDuckMode();
+    return;
+  }
+  if (payload.action === 'journal') {
+    await openJournalPanel();
+    return;
+  }
+  if (payload.action === 'promptLibrary') {
+    await openPromptLibraryModal();
+    return;
+  }
+  if (payload.action === 'explain') {
+    if (payload.empty) {
+      showCodingPreviewBubble({
+        title: 'Explain clipboard',
+        noteText: 'Clipboard is empty — copy a short snippet first.',
+        showConfirm: false,
+        cancelLabel: 'Close',
+        context: { mode: 'explain', type: 'offline' },
+      });
+    } else {
+      showCodingPreviewBubble({
+        title: 'Explain snippet?',
+        snippetText: payload.preview || '',
+        noteText: 'Runs locally via Ollama first. Never saved or logged.',
+        confirmLabel: 'Explain',
+        cancelLabel: 'Cancel',
+        showConfirm: true,
+        context: { mode: 'explain', type: 'preview' },
+      });
+    }
+    return;
+  }
+  if (payload.action === 'promptReview') {
+    if (payload.empty) {
+      showCodingPreviewBubble({
+        title: 'Prompt review',
+        noteText: 'Clipboard is empty — copy a prompt or type /review <text> in chat.',
+        showConfirm: false,
+        cancelLabel: 'Close',
+        context: { mode: 'promptReview', type: 'offline' },
+      });
+    } else {
+      showCodingPreviewBubble({
+        title: 'Review clipboard prompt?',
+        snippetText: payload.preview || '',
+        noteText: 'Runs locally via Ollama first. Never saved unless you type "save".',
+        confirmLabel: 'Review',
+        cancelLabel: 'Cancel',
+        showConfirm: true,
+        context: { mode: 'promptReview', type: 'preview' },
+      });
+    }
+  }
+});
+
+// Hydrate initial focus state if enabled cleanly (inert no-op when off)
+window.petAPI?.getFocusState?.().then((st) => {
+  if (st && typeof st === 'object') {
+    focusUiState = { ...focusUiState, ...st };
+  }
+}).catch(() => {});

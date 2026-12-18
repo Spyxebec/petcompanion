@@ -924,10 +924,296 @@
     body.reduced-motion .game-modal,
     body.reduced-motion .game-modal.open,
     body.reduced-motion .adopt-modal,
-    body.reduced-motion .adopt-modal.open {
+    body.reduced-motion .adopt-modal.open,
+    body.reduced-motion .coding-preview-bubble,
+    body.reduced-motion .coding-panel-modal,
+    body.reduced-motion .coding-panel-modal.open {
       translate: none;
       scale: none;
       transition-duration: 100ms;
+    }
+
+    /* Coding Helper: subtle Focus progress ring (never captures pointer events) */
+    .focus-ring {
+      position: fixed;
+      pointer-events: none;
+      display: none;
+      z-index: 4;
+      border-radius: 50%;
+      opacity: 0;
+      transition: opacity 260ms ease;
+    }
+
+    .focus-ring.active {
+      display: block;
+      opacity: 0.85;
+    }
+
+    .focus-ring-track {
+      width: 100%;
+      height: 100%;
+      border-radius: 50%;
+      background: conic-gradient(
+        rgba(232, 179, 108, 0.72) var(--focus-deg, 0deg),
+        rgba(255, 232, 200, 0.12) var(--focus-deg, 0deg) 360deg
+      );
+      -webkit-mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+      mask: radial-gradient(farthest-side, transparent calc(100% - 3px), #000 calc(100% - 2px));
+    }
+
+    /* Mode exit pill in chat header */
+    .chat-mode-exit {
+      display: none;
+      height: 19px;
+      padding: 0 7px;
+      border: 1px solid rgba(255, 232, 200, 0.2);
+      border-radius: 9px;
+      background: rgba(217, 161, 108, 0.18);
+      color: #ffefd6;
+      font-size: 10px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .chat-mode-exit.visible {
+      display: inline-flex;
+      align-items: center;
+    }
+
+    .chat-mode-exit:hover {
+      background: rgba(217, 161, 108, 0.34);
+    }
+
+    .chat-msg.compare-card {
+      background: rgba(48, 34, 28, 0.92);
+      border: 1px solid rgba(255, 224, 178, 0.18);
+      white-space: pre-wrap;
+      font-size: 11px;
+      line-height: 1.4;
+    }
+
+    /* Coding preview / cloud-warning anchored bubble */
+    .coding-preview-bubble {
+      position: fixed;
+      width: 268px;
+      padding: 10px 12px;
+      border-radius: 14px;
+      background: rgba(34, 25, 22, 0.94);
+      border: 1px solid rgba(255, 224, 178, 0.2);
+      box-shadow: 0 12px 26px rgba(18, 11, 8, 0.38);
+      color: #fdf6ec;
+      font-size: 11.5px;
+      line-height: 1.4;
+      display: none;
+      opacity: 0;
+      z-index: 25;
+      transition: opacity 160ms ease, translate 180ms cubic-bezier(0.22, 1, 0.36, 1);
+    }
+
+    .coding-preview-bubble.open {
+      display: flex;
+      flex-direction: column;
+      gap: 7px;
+      opacity: 1;
+    }
+
+    .coding-preview-title {
+      font-size: 11px;
+      font-weight: 700;
+      color: #ffcf8f;
+    }
+
+    .coding-preview-snippet {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(255, 240, 220, 0.06);
+      border: 1px solid rgba(255, 224, 178, 0.12);
+      color: #e8d8c5;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 10.5px;
+      word-break: break-word;
+      max-height: 54px;
+      overflow: hidden;
+    }
+
+    .coding-preview-note {
+      font-size: 11px;
+      color: #f3c892;
+    }
+
+    .coding-preview-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 6px;
+    }
+
+    /* Cozy Coding Helper Settings / Journal / Prompt Library panels */
+    .coding-panel-modal {
+      position: fixed;
+      width: 344px;
+      max-height: 468px;
+      padding: 12px 14px;
+      border-radius: 16px;
+      background: rgba(34, 25, 22, 0.96);
+      border: 1px solid rgba(255, 224, 178, 0.2);
+      box-shadow: 0 18px 36px rgba(18, 11, 8, 0.44);
+      color: #fdf6ec;
+      display: none;
+      flex-direction: column;
+      gap: 8px;
+      z-index: 32;
+      opacity: 0;
+      left: 50%;
+      top: 50%;
+      transform: translate(-50%, -50%);
+      transition: opacity 180ms ease;
+    }
+
+    .coding-panel-modal.open {
+      display: flex;
+      opacity: 1;
+    }
+
+    .coding-panel-body {
+      display: flex;
+      flex-direction: column;
+      gap: 8px;
+      overflow-y: auto;
+      max-height: 365px;
+      padding-right: 4px;
+      font-size: 11.5px;
+      line-height: 1.4;
+    }
+
+    .coding-notice {
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(217, 161, 108, 0.12);
+      border: 1px solid rgba(255, 224, 178, 0.18);
+      color: #eed6ba;
+      font-size: 10.5px;
+    }
+
+    .coding-feature-row {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(255, 240, 220, 0.04);
+      border: 1px solid rgba(255, 224, 178, 0.1);
+    }
+
+    .coding-feature-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      font-weight: 600;
+      color: #ffefd6;
+    }
+
+    .coding-feature-sub {
+      font-size: 10.5px;
+      color: #d6c3af;
+    }
+
+    .coding-hotkey-badge {
+      font-size: 10px;
+      padding: 1px 6px;
+      border-radius: 8px;
+      background: rgba(255, 232, 200, 0.1);
+      color: #f3d2a5;
+      font-family: ui-monospace, Consolas, monospace;
+    }
+
+    .coding-hotkey-badge.unavailable {
+      background: rgba(229, 107, 111, 0.22);
+      color: #ffb8b8;
+    }
+
+    .coding-inline-controls {
+      display: flex;
+      flex-wrap: wrap;
+      align-items: center;
+      gap: 8px;
+      margin-top: 2px;
+      font-size: 10.5px;
+      color: #e6d2bc;
+    }
+
+    .coding-num-input {
+      width: 48px;
+      padding: 2px 5px;
+      border-radius: 6px;
+      border: 1px solid rgba(255, 224, 178, 0.2);
+      background: rgba(255, 240, 220, 0.08);
+      color: #fdf6ec;
+      font-size: 11px;
+    }
+
+    .coding-lib-item {
+      display: flex;
+      flex-direction: column;
+      gap: 4px;
+      padding: 7px 9px;
+      border-radius: 10px;
+      background: rgba(255, 240, 220, 0.05);
+      border: 1px solid rgba(255, 224, 178, 0.12);
+    }
+
+    .coding-lib-item-top {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 6px;
+      font-weight: 600;
+      color: #ffefd6;
+    }
+
+    .coding-btn-sm {
+      padding: 4px 9px;
+      border-radius: 8px;
+      border: 1px solid rgba(255, 224, 178, 0.2);
+      background: rgba(255, 240, 220, 0.1);
+      color: #fdf6ec;
+      font-size: 11px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+
+    .coding-btn-sm.primary {
+      background: #d9a16c;
+      color: #2b1d17;
+      border-color: transparent;
+    }
+
+    .coding-btn-sm:hover {
+      filter: brightness(1.08);
+    }
+
+    .journal-grid {
+      display: grid;
+      grid-template-columns: repeat(2, 1fr);
+      gap: 6px;
+    }
+
+    .journal-stat {
+      padding: 6px 8px;
+      border-radius: 8px;
+      background: rgba(255, 240, 220, 0.06);
+      font-size: 11px;
+    }
+
+    .journal-summary-box {
+      padding: 8px 10px;
+      border-radius: 10px;
+      background: rgba(255, 240, 220, 0.07);
+      border: 1px solid rgba(255, 224, 178, 0.15);
+      color: #fdf6ec;
+      font-size: 11.5px;
+      line-height: 1.45;
+      white-space: pre-wrap;
     }
 
     @starting-style {
@@ -944,10 +1230,15 @@
 <body>
   <canvas id="pet-canvas"></canvas>
 
+  <div id="focus-ring" class="focus-ring" aria-hidden="true">
+    <div id="focus-ring-track" class="focus-ring-track"></div>
+  </div>
+
   <div id="chat-bubble" class="chat-bubble" role="dialog" aria-label="Chat with Cybercat">
     <div class="chat-header">
       <div class="chat-header-left">
         <span id="chat-title">Talking to: Cybercat</span>
+        <button id="chat-mode-exit" class="chat-mode-exit" type="button" title="Return to normal chat (Esc)">Exit mode</button>
         <button id="chat-swap-btn" class="chat-swap-btn" type="button" title="Switch companion" aria-label="Switch companion">⇄</button>
         <span id="chat-state-label" class="chat-state-label">content</span>
         <input id="volume-slider" type="range" min="0" max="100" value="80" title="Volume" aria-label="Volume" style="width:48px;height:12px;accent-color:#d9a16c;cursor:pointer;margin-left:4px;">
@@ -1049,6 +1340,135 @@
         <button id="adopt-confirm-btn" class="game-btn" type="submit">Adopt</button>
       </div>
     </form>
+  </div>
+
+  <div id="coding-preview-bubble" class="coding-preview-bubble" role="dialog" aria-label="Coding preview">
+    <div id="coding-preview-title" class="coding-preview-title">Explain snippet</div>
+    <div id="coding-preview-snippet" class="coding-preview-snippet"></div>
+    <div id="coding-preview-note" class="coding-preview-note" style="display:none;"></div>
+    <div class="coding-preview-actions">
+      <button id="coding-preview-cancel" class="coding-btn-sm" type="button">Cancel</button>
+      <button id="coding-preview-confirm" class="coding-btn-sm primary" type="button">Explain</button>
+    </div>
+    <div id="coding-preview-tail" class="proactive-tail"></div>
+  </div>
+
+  <div id="coding-settings-modal" class="coding-panel-modal" role="dialog" aria-label="Coding helper settings">
+    <div class="adopt-header">
+      <span>Coding helper (all default OFF)</span>
+      <button id="coding-settings-close" class="game-close" type="button" aria-label="Close coding settings">×</button>
+    </div>
+    <div class="coding-panel-body">
+      <div class="coding-notice">
+        Detects which app is in the foreground (app name only, never window titles) to start focus sessions and build the journal. Local only.
+      </div>
+      <div class="coding-notice">
+        Saved prompts are stored locally as plaintext — don't save secrets.
+      </div>
+      <label class="coding-feature-row">
+        <span class="coding-feature-top">
+          <span>Enable Coding helper</span>
+          <input id="coding-opt-master" type="checkbox">
+        </span>
+        <span class="coding-feature-sub">Master opt-in switch. All hotkeys and coding probes stay off until enabled.</span>
+      </label>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-duck" type="checkbox"> Rubber Duck Debugging</label>
+          <span id="hotkey-status-rubberDuck" class="coding-hotkey-badge">Ctrl+Alt+D</span>
+        </div>
+        <span class="coding-feature-sub">One short clarifying question (&lt;= 15 words). Never solves unless you ask "just tell me".</span>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-focus" type="checkbox"> Focus Sessions</label>
+          <span id="hotkey-status-focus" class="coding-hotkey-badge">Ctrl+Alt+F</span>
+        </div>
+        <span class="coding-feature-sub">Auto-starts while coding; mutes banter and offers one 20-20-20 eye break prompt.</span>
+        <div class="coding-inline-controls">
+          <label>Work min <input id="coding-focus-work" class="coding-num-input" type="number" min="5" max="180" value="50"></label>
+          <label>Break min <input id="coding-focus-break" class="coding-num-input" type="number" min="1" max="60" value="10"></label>
+          <label><input id="coding-focus-mute" type="checkbox" checked> Mute proactive</label>
+        </div>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-explain" type="checkbox"> Explain Clipboard</label>
+          <span id="hotkey-status-explainClipboard" class="coding-hotkey-badge">Ctrl+Alt+E</span>
+        </div>
+        <span class="coding-feature-sub">Reads clipboard ONLY on hotkey + confirm. Never logged or saved.</span>
+        <div class="coding-inline-controls">
+          <label><input id="coding-explain-cloud" type="checkbox"> Allow Gemini cloud fallback (with confirm)</label>
+        </div>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-journal" type="checkbox"> Daily Coding Journal</label>
+          <span id="hotkey-status-journal" class="coding-hotkey-badge">Ctrl+Alt+J</span>
+        </div>
+        <span class="coding-feature-sub">Derived categories, minutes, sessions, breaks &amp; review counts only. Kept 30 days.</span>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-coach" type="checkbox"> Prompt Coach</label>
+          <span id="hotkey-status-promptCoach" class="coding-hotkey-badge">Ctrl+Alt+P</span>
+        </div>
+        <span class="coding-feature-sub">On-demand critique, targeted rewrites &amp; prompt library (Ctrl+Alt+Shift+P or /review).</span>
+        <div class="coding-inline-controls">
+          <span id="hotkey-status-promptCoachLibrary" class="coding-hotkey-badge">Ctrl+Alt+Shift+P</span>
+          <label><input id="coding-coach-cloud" type="checkbox"> Allow cloud fallback (with confirm)</label>
+        </div>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
+          <label><input id="coding-opt-stuck" type="checkbox"> Stuck Detector (opt-in)</label>
+          <span class="coding-hotkey-badge">20m cooldown</span>
+        </div>
+        <span class="coding-feature-sub">Gently offers Duck mode if idle &gt;= 90s mid-session with no recent chat.</span>
+      </div>
+    </div>
+    <div class="adopt-actions" style="justify-content:space-between;">
+      <div style="display:flex;gap:6px;">
+        <button id="coding-open-journal-btn" class="coding-btn-sm" type="button">Journal</button>
+        <button id="coding-open-library-btn" class="coding-btn-sm" type="button">Library</button>
+      </div>
+      <button id="coding-settings-done" class="coding-btn-sm primary" type="button">Done</button>
+    </div>
+  </div>
+
+  <div id="journal-panel" class="coding-panel-modal" role="dialog" aria-label="Daily coding journal">
+    <div class="adopt-header">
+      <span id="journal-panel-title">Daily Coding Journal</span>
+      <button id="journal-panel-close" class="game-close" type="button" aria-label="Close journal">×</button>
+    </div>
+    <div class="coding-panel-body">
+      <div class="coding-notice">Derived metrics only — never stores window titles, URLs, file names, or prompt text.</div>
+      <div id="journal-metrics-grid" class="journal-grid"></div>
+      <div id="journal-summary-box" class="journal-summary-box"></div>
+    </div>
+    <div class="adopt-actions">
+      <button id="journal-copy-btn" class="coding-btn-sm primary" type="button">Copy summary</button>
+      <button id="journal-close-btn" class="coding-btn-sm" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="prompt-library-modal" class="coding-panel-modal" role="dialog" aria-label="Prompt library picker">
+    <div class="adopt-header">
+      <span>Prompt Library (Ctrl+Alt+Shift+P)</span>
+      <button id="prompt-lib-close" class="game-close" type="button" aria-label="Close prompt library">×</button>
+    </div>
+    <div class="coding-notice">Saved prompts are stored locally as plaintext — don't save secrets.</div>
+    <input id="prompt-lib-search" class="adopt-input" type="search" placeholder="Search saved prompts..." autocomplete="off">
+    <div id="prompt-lib-list" class="coding-panel-body" style="max-height:240px;"></div>
+    <div class="adopt-actions">
+      <button id="prompt-lib-cancel" class="coding-btn-sm" type="button">Close</button>
+    </div>
   </div>
 
   <div id="debug-overlay" aria-live="off"></div>

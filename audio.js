@@ -123,37 +123,38 @@
     osc.stop(tEnd + 0.005);
   }
 
-  function play(name) {
+  function play(name, options = {}) {
     if (muted || !audioCtx) return;
     if (audioCtx.state === 'suspended') {
       if (!unlockedByGesture) return;
       audioCtx.resume().catch(() => {});
     }
+    const g = Number.isFinite(options?.gainScale) ? Math.max(0.05, Math.min(2, options.gainScale)) : 1;
 
     switch (name) {
       case 'blip':
-        scheduleTone({ type: 'square', startFreq: 880, durationSec: 0.06, peakGain: 0.08 });
+        scheduleTone({ type: 'square', startFreq: 880, durationSec: 0.06, peakGain: 0.08 * g });
         break;
       case 'proactive':
-        scheduleTone({ type: 'sine', startFreq: 780, durationSec: 0.045, peakGain: 0.025 });
+        scheduleTone({ type: 'sine', startFreq: 780, durationSec: 0.045, peakGain: 0.025 * g });
         break;
       case 'comment':
-        scheduleTone({ type: 'sine', startFreq: 700, durationSec: 0.04, peakGain: 0.015 });
+        scheduleTone({ type: 'sine', startFreq: 700, durationSec: 0.04, peakGain: 0.015 * g });
         break;
       case 'banter':
-        scheduleTone({ type: 'sine', startFreq: 660, durationSec: 0.045, peakGain: 0.02, startOffsetSec: 0 });
-        scheduleTone({ type: 'sine', startFreq: 880, durationSec: 0.055, peakGain: 0.02, startOffsetSec: 0.07 });
+        scheduleTone({ type: 'sine', startFreq: 660, durationSec: 0.045, peakGain: 0.02 * g, startOffsetSec: 0 });
+        scheduleTone({ type: 'sine', startFreq: 880, durationSec: 0.055, peakGain: 0.02 * g, startOffsetSec: 0.07 });
         break;
       case 'reply':
-        scheduleTone({ type: 'square', startFreq: 660, durationSec: 0.06, peakGain: 0.08, startOffsetSec: 0 });
-        scheduleTone({ type: 'square', startFreq: 880, durationSec: 0.06, peakGain: 0.08, startOffsetSec: 0.06 });
+        scheduleTone({ type: 'square', startFreq: 660, durationSec: 0.06, peakGain: 0.08 * g, startOffsetSec: 0 });
+        scheduleTone({ type: 'square', startFreq: 880, durationSec: 0.06, peakGain: 0.08 * g, startOffsetSec: 0.06 });
         break;
       case 'hover': {
         const now = performance.now();
         if (now - lastHoverAt < HOVER_THROTTLE_MS) return;
         lastHoverAt = now;
         // ~ -24dB relative to 0.1
-        scheduleTone({ type: 'sine', startFreq: 1200, durationSec: 0.03, peakGain: 0.0063 });
+        scheduleTone({ type: 'sine', startFreq: 1200, durationSec: 0.03, peakGain: 0.0063 * g });
         break;
       }
       case 'click':
@@ -162,7 +163,7 @@
           startFreq: 440,
           endFreq: 300,
           durationSec: 0.08,
-          peakGain: 0.09,
+          peakGain: 0.09 * g,
         });
         break;
       case 'wake':
@@ -171,7 +172,7 @@
           startFreq: 330,
           endFreq: 660,
           durationSec: 0.2,
-          peakGain: 0.1,
+          peakGain: 0.1 * g,
         });
         break;
       case 'error':
