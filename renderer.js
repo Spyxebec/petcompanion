@@ -5523,22 +5523,22 @@ function updateChatHeaderModeUI() {
   if (chatMode === 'duck') {
     chatTitleEl.textContent = 'Duck mode (Esc or "solved")';
     chatModeExitBtn?.classList.add('visible');
-    chatInput.maxLength = 600;
+    chatInput.maxLength = 2000;
     chatInput.placeholder = 'Talk through the bug ("solved" exits, "just tell me" solves)...';
   } else if (chatMode === 'promptReview') {
     chatTitleEl.textContent = 'Prompt review (Esc or "done")';
     chatModeExitBtn?.classList.add('visible');
-    chatInput.maxLength = 2000;
+    chatInput.maxLength = 4000;
     chatInput.placeholder = 'shorter · add examples · more specific · why · save · compare · expand · done';
   } else if (chatMode === 'explain') {
     chatTitleEl.textContent = 'Explain snippet (Esc to exit)';
     chatModeExitBtn?.classList.add('visible');
-    chatInput.maxLength = 240;
+    chatInput.maxLength = 4000;
     chatInput.placeholder = 'Say something...';
   } else {
     chatTitleEl.textContent = `Talking to: ${petName}`;
     chatModeExitBtn?.classList.remove('visible');
-    chatInput.maxLength = 240;
+    chatInput.maxLength = 4000;
     chatInput.placeholder = 'Say something...';
   }
 }
