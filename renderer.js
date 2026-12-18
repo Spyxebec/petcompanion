@@ -355,6 +355,8 @@ const statEnergyBar = document.getElementById('stat-energy');
 const statHungerBar = document.getElementById('stat-hunger');
 const statMoodBar = document.getElementById('stat-mood');
 const chatCloseBtn = document.getElementById('chat-close');
+const chatExpandBtn = document.getElementById('chat-expand');
+let chatExpanded = false;
 const chatMessagesEl = document.getElementById('chat-messages');
 const chatTypingEl = document.getElementById('chat-typing');
 const chatForm = document.getElementById('chat-form');
@@ -1303,12 +1305,27 @@ function positionBubbleElement(
 
 function positionChatBubble() {
   positionBubbleElement(chatBubble, chatTail, getActiveChatPet(), {
-    fallbackWidth: 300,
-    fallbackHeight: 180,
+    fallbackWidth: chatExpanded ? 480 : 300,
+    fallbackHeight: chatExpanded ? 360 : 180,
     gap: 14,
     minTailOffset: 18,
     force: true,
   });
+}
+
+function setChatExpanded(expanded) {
+  chatExpanded = Boolean(expanded);
+  chatBubble.classList.toggle('expanded', chatExpanded);
+  if (chatExpandBtn) {
+    chatExpandBtn.setAttribute('aria-expanded', String(chatExpanded));
+    chatExpandBtn.setAttribute('aria-label', chatExpanded ? 'Shrink chat' : 'Enlarge chat');
+    chatExpandBtn.title = chatExpanded ? 'Shrink chat' : 'Enlarge chat';
+    chatExpandBtn.textContent = chatExpanded ? '⤡' : '⤢';
+  }
+  if (chatOpen) {
+    positionChatBubble();
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+  }
 }
 
 function positionProactiveBubble({ force = false } = {}) {
@@ -2289,6 +2306,14 @@ async function handleChatSubmit(userText) {
     return;
   }
 
+  if (trimmed.toLowerCase() === '/clear') {
+    pet.recentMessages.length = 0;
+    chatMessagesEl.innerHTML = '';
+    syncStateToMain(pet);
+    positionChatBubble();
+    return;
+  }
+
   if (trimmed.toLowerCase() === '/forget me') {
     pet.facts = { userName: null, likes: [], notes: [] };
     pet.recentMessages.length = 0;
@@ -2645,7 +2670,7 @@ async function openChat(targetPet = getActiveChatPet()) {
   if (!wasOpen) {
     const visLeft = visibleBounds ? visibleBounds.left : 0;
     const visRight = visibleBounds ? visibleBounds.right : cachedViewportW;
-    const estWidth = Math.min(300, Math.max(160, visRight - visLeft - 16));
+    const estWidth = Math.min(chatExpanded ? 480 : 300, Math.max(160, visRight - visLeft - 16));
     const petCenterX = getPetWorldAnchor(pet, 'anchorHead').x;
     const estLeft = Math.min(
       Math.max(visLeft + 8, petCenterX - estWidth / 2),
@@ -4757,6 +4782,12 @@ proactiveBubble.addEventListener('click', async (event) => {
 
 chatCloseBtn.addEventListener('click', () => {
   closeChat();
+});
+
+chatExpandBtn?.addEventListener('click', (event) => {
+  event.stopPropagation();
+  setChatExpanded(!chatExpanded);
+  chatInput.focus({ preventScroll: true });
 });
 
 chatSwapBtn.addEventListener('click', (event) => {

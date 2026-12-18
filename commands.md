@@ -8,6 +8,7 @@ All slash commands below are entered directly in the robot's chat input (`#chat-
 
 | Command | Description | Arguments / Values |
 | :--- | :--- | :--- |
+| `/clear` | Clears the chat messages and `recentMessages` for the active robot while keeping remembered user facts. | — |
 | `/forget me` | Clears remembered user facts (`userName`, `likes`, `notes`) and `recentMessages` for the active robot. | — |
 | `/traits` | Prints a table of the active robot's current personality trait values. | — |
 | `/trait set <name> <0..100>` | Sets a personality trait on the active robot and saves immediately. | `name`: `chatty`, `clingy`, `grumpy`, `curious`, `chill`<br>`value`: `0`–`100` |

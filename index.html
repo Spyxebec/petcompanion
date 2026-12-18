@@ -71,6 +71,11 @@
       transform-origin: var(--tail-x, 50%) -10px;
     }
 
+    .chat-bubble.expanded {
+      width: 480px;
+      max-height: min(460px, calc(100vh - 32px));
+    }
+
     .chat-bubble.open {
       display: flex;
       opacity: 1;
@@ -198,7 +203,8 @@
     .stat-fill.hunger { background: #ef8c6b; }
     .stat-fill.mood { background: #8ec89a; }
 
-    .chat-close {
+    .chat-close,
+    .chat-expand {
       flex-shrink: 0;
       background: #281e1b;
       color: #cbb5a2;
@@ -214,12 +220,18 @@
       transition: color 140ms ease, border-color 140ms ease, transform 120ms ease;
     }
 
-    .chat-close:hover {
+    .chat-expand {
+      font-size: 12px;
+    }
+
+    .chat-close:hover,
+    .chat-expand:hover {
       color: #ffe2b8;
       border-color: #d9a16c;
     }
 
-    .chat-close:active {
+    .chat-close:active,
+    .chat-expand:active {
       transform: scale(0.94);
     }
 
@@ -233,6 +245,11 @@
       flex-direction: column;
       gap: 6px;
       background: #281e1b;
+    }
+
+    .chat-bubble.expanded .chat-messages {
+      min-height: 140px;
+      max-height: min(340px, calc(100vh - 140px));
     }
 
     .chat-messages::-webkit-scrollbar {
@@ -1248,6 +1265,7 @@
         <span class="stat-pill">H<span class="stat-bar"><span id="stat-hunger" class="stat-fill hunger"></span></span></span>
         <span class="stat-pill">M<span class="stat-bar"><span id="stat-mood" class="stat-fill mood"></span></span></span>
       </div>
+      <button id="chat-expand" class="chat-expand" type="button" aria-label="Enlarge chat" aria-expanded="false" title="Enlarge chat">⤢</button>
       <button id="chat-close" class="chat-close" type="button" aria-label="Close chat">×</button>
     </div>
     <div id="chat-messages" class="chat-messages"></div>
