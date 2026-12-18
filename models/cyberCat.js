@@ -3,14 +3,15 @@
 // Nominal height ~240px, width ~180px. Scale via ctx.scale or passed scale.
 
 (function createCyberCatModule(root) {
-  const OUTLINE = '#0b0d0e';
   const OUTLINE_W = 7.5;
 
   const PALETTE = {
+    outline: '#0b0d0e',
     metalHighlight: '#dce7e4',
     metalLight: '#b7c6c3',
     metalMid: '#859694',
     metalDark: '#526160',
+    helmetGlare: 'rgba(255, 255, 255, 0.28)',
     podDark: '#2a3338',
     collarTop: '#24303a',
     collarBot: '#182028',
@@ -18,6 +19,8 @@
     visorBot: '#232a31',
     visorBezel: 'rgba(170, 225, 235, 0.16)',
     visorGlare: 'rgba(225, 250, 255, 0.13)',
+    eyeBase: '#ffe736',
+    eyeCatchlight: 'rgba(255, 255, 236, 0.85)',
     mouth: '#f6d244',
     mouthInner: '#59460e',
     tunicTop: '#0d2e54',
@@ -26,9 +29,9 @@
     tunicShade: 'rgba(5, 16, 32, 0.24)',
     circuit: '#5ff4ff',
     circuitCore: '#e6ffff',
-    innerEar: '#28363b',
+    innerEar: '#363042',
     whisker: 'rgba(95, 244, 255, 0.42)',
-    blush: 'rgba(255, 120, 152, 0.58)',
+    blush: 'rgba(255, 130, 165, 0.65)',
     shadow: 'rgba(0, 0, 0, 0.18)',
   };
 
@@ -92,16 +95,23 @@
     return `rgb(${R},${G},${B})`;
   }
 
+  function lerpVal(cur, target, alpha) {
+    return cur + (target - cur) * alpha;
+  }
+
   function createCyberCatModel() {
     const params = {
       bobPhase: 0,
       bobAmp: 3,
+      bobFreq: 4,
       bodyScaleX: 1,
       bodyScaleY: 1,
       tilt: 0,
       facing: 1,
       eyeOpen: 1,
       eyeShape: 'normal', // 'normal' | 'closed' | 'squint' | 'heart' | 'wide' | 'spinner'
+      prevEyeShape: 'normal',
+      eyeCrossfade: 1,
       spinnerPhase: 0,
       happySquint: 0,
       eyeLookX: 0,
@@ -111,14 +121,54 @@
       mouthOpen: 0,
       earPerk: 0,
       tailPhase: 0,
-      tailWag: 1,
+      tailWag: 0.65,
       circuitGlow: 1,
-      trimPulsePos: -1, // -1 = off, 0..1 = traveling neck -> hem
-      trimFlash: 0,     // 0..1 = spike / catch flash
+      trimPulsePos: 0,
+      trimPulseAlpha: 0,
+      trimFlash: 0,
       footPhase: 0,
+      footStride: 0,
+      walkSpeed: 0,
+      turnHop: 0,
+      squash: 0,
+      squashVel: 0,
+      blush: 0,
+      reducedMotion: false,
+    };
+
+    const targets = {
+      bobAmp: 3,
+      bobFreq: 4,
+      bodyScaleX: 1,
+      bodyScaleY: 1,
+      tilt: 0,
+      facing: 1,
+      eyeOpen: 1,
+      eyeShape: 'normal',
+      happySquint: 0,
+      eyeLookX: 0,
+      eyeLookY: 0,
+      eyeHue: 0,
+      eyeBrightness: 1,
+      mouthOpen: 0,
+      earPerk: 0,
+      tailWag: 0.65,
+      circuitGlow: 1,
+      trimPulseActive: 0,
+      trimFlash: 0,
+      footStride: 0,
+      walkSpeed: 0,
       squash: 0,
       blush: 0,
+      reducedMotion: false,
     };
+
+    let turnActive = false;
+    let turnElapsed = 0;
+    let turnFromFacing = 1;
+    let turnToFacing = 1;
+    const TURN_DURATION_SEC = 0.16;
+    const EYE_CROSSFADE_SEC = 0.12;
 
     const renderParams = { ...params };
     let cachedGradCtx = null;
@@ -126,7 +176,7 @@
     let cachedHeadGrad = null;
     let cachedVisorGrad = null;
     let cachedEyeKey = '';
-    let cachedEyeColor = '#ffea52';
+    let cachedEyeColor = PALETTE.eyeBase;
 
     function ensureGradients(ctx) {
       if (cachedGradCtx === ctx && cachedTunicGrad && cachedHeadGrad && cachedVisorGrad) return;
@@ -153,16 +203,136 @@
       const key = `${qHue}:${qBright}`;
       if (key !== cachedEyeKey) {
         cachedEyeKey = key;
-        cachedEyeColor = hueShiftHex('#ffea52', qHue, qBright / 100);
+        cachedEyeColor = hueShiftHex(PALETTE.eyeBase, qHue, qBright / 100);
       }
       return cachedEyeColor;
+    }
+
+    function setTargets(partial) {
+      if (!partial || typeof partial !== 'object') return;
+      Object.assign(targets, partial);
+    }
+
+    function setParams(partial) {
+      if (!partial || typeof partial !== 'object') return;
+      Object.assign(params, partial);
+      Object.assign(targets, partial);
+      if (partial.eyeShape) {
+        params.prevEyeShape = partial.eyeShape;
+        params.eyeCrossfade = 1;
+      }
+    }
+
+    function update(dtSeconds) {
+      const dt = Math.max(0, Math.min(0.1, Number(dtSeconds) || 0));
+      if (dt === 0) return;
+
+      const reduced = Boolean(targets.reducedMotion);
+      params.reducedMotion = reduced;
+
+      // 120ms crossfade between eye shapes instead of instant enum snap
+      const nextShape = targets.eyeShape || 'normal';
+      if (nextShape !== params.eyeShape) {
+        params.prevEyeShape = params.eyeShape;
+        params.eyeShape = nextShape;
+        params.eyeCrossfade = reduced ? 1 : 0;
+      }
+      if (params.eyeCrossfade < 1) {
+        params.eyeCrossfade = Math.min(1, params.eyeCrossfade + dt / EYE_CROSSFADE_SEC);
+      }
+
+      const fastAlpha = 1 - Math.exp(-16 * dt);
+      const medAlpha = 1 - Math.exp(-11 * dt);
+      const slowAlpha = 1 - Math.exp(-7 * dt);
+
+      // Continuous state-driven lerps
+      params.bodyScaleX = lerpVal(params.bodyScaleX, targets.bodyScaleX, fastAlpha);
+      params.bodyScaleY = lerpVal(params.bodyScaleY, targets.bodyScaleY, fastAlpha);
+      params.tilt = lerpVal(params.tilt, reduced ? 0 : targets.tilt, medAlpha);
+      params.eyeOpen = lerpVal(params.eyeOpen, targets.eyeOpen, fastAlpha);
+      params.happySquint = lerpVal(params.happySquint, targets.happySquint, medAlpha);
+      params.eyeLookX = lerpVal(params.eyeLookX, targets.eyeLookX, fastAlpha);
+      params.eyeLookY = lerpVal(params.eyeLookY, targets.eyeLookY, fastAlpha);
+      params.eyeHue = lerpVal(params.eyeHue, targets.eyeHue, slowAlpha);
+      params.eyeBrightness = lerpVal(params.eyeBrightness, targets.eyeBrightness, medAlpha);
+      params.mouthOpen = lerpVal(params.mouthOpen, targets.mouthOpen, fastAlpha);
+      params.earPerk = lerpVal(params.earPerk, targets.earPerk, medAlpha);
+      params.circuitGlow = lerpVal(params.circuitGlow, targets.circuitGlow, medAlpha);
+      params.trimFlash = lerpVal(params.trimFlash, targets.trimFlash, fastAlpha);
+      params.blush = lerpVal(params.blush, targets.blush, medAlpha);
+
+      // Underdamped spring on squash so react/petted/land squash slightly overshoots and settles
+      const squashTarget = reduced ? 0 : targets.squash;
+      const stiffness = 190;
+      const damping = 16;
+      const accel = (squashTarget - params.squash) * stiffness - params.squashVel * damping;
+      params.squashVel += accel * dt;
+      params.squash += params.squashVel * dt;
+
+      // 160ms edge-on turn with a small hop
+      const targetFacing = targets.facing >= 0 ? 1 : -1;
+      if (reduced) {
+        params.facing = targetFacing;
+        params.turnHop = 0;
+        turnActive = false;
+      } else {
+        if (!turnActive && Math.sign(targetFacing) !== Math.sign(params.facing)) {
+          turnActive = true;
+          turnElapsed = 0;
+          turnFromFacing = params.facing >= 0 ? 1 : -1;
+          turnToFacing = targetFacing;
+        }
+        if (turnActive) {
+          turnElapsed += dt;
+          const u = Math.min(1, turnElapsed / TURN_DURATION_SEC);
+          const smooth = u * u * (3 - 2 * u);
+          params.facing = lerpVal(turnFromFacing, turnToFacing, smooth);
+          params.turnHop = Math.sin(u * Math.PI) * 5;
+          if (u >= 1) {
+            params.facing = turnToFacing;
+            params.turnHop = 0;
+            turnActive = false;
+          }
+        } else {
+          params.facing = targetFacing;
+          params.turnHop = 0;
+        }
+      }
+
+      // Smooth bob, tail, distance-based walk stride, and trim pulse (no phase resets)
+      params.bobAmp = lerpVal(params.bobAmp, reduced ? 0 : targets.bobAmp, medAlpha);
+      params.bobFreq = lerpVal(params.bobFreq, targets.bobFreq, medAlpha);
+      params.tailWag = lerpVal(params.tailWag, reduced ? 0 : targets.tailWag, slowAlpha);
+      params.footStride = lerpVal(params.footStride, reduced ? 0 : targets.footStride, fastAlpha);
+      params.walkSpeed = lerpVal(params.walkSpeed, targets.walkSpeed || 0, fastAlpha);
+      params.trimPulseAlpha = lerpVal(
+        params.trimPulseAlpha,
+        reduced ? 0 : targets.trimPulseActive,
+        medAlpha
+      );
+
+      if (!reduced) {
+        params.bobPhase += dt * params.bobFreq;
+        params.tailPhase += dt * (1.8 + 2.2 * Math.max(0, params.tailWag));
+        if (params.footStride > 0.01) {
+          const speedPx = Math.max(20, params.walkSpeed || 80);
+          params.footPhase += (speedPx / 5.5) * dt;
+        }
+        if (params.trimPulseAlpha > 0.01) {
+          params.trimPulsePos = (params.trimPulsePos + dt * 1.4) % 1;
+        }
+      }
+
+      if (params.eyeShape === 'spinner' || params.prevEyeShape === 'spinner') {
+        params.spinnerPhase += dt * 9;
+      }
     }
 
     function drawShadow(ctx) {
       ctx.save();
       ctx.fillStyle = PALETTE.shadow;
       ctx.beginPath();
-      ctx.ellipse(0, 0, 70, 15, 0, 0, Math.PI * 2);
+      ctx.ellipse(0, 0, 62, 13, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
     }
@@ -175,7 +345,6 @@
       ctx.lineJoin = 'round';
       ctx.lineCap = 'round';
 
-      // Graceful S-curve tapered cyber-cat tail
       ctx.beginPath();
       ctx.moveTo(6, 5);
       ctx.bezierCurveTo(-26, 14, -56, -2, -52, -38);
@@ -186,11 +355,10 @@
 
       ctx.fillStyle = PALETTE.metalMid;
       ctx.fill();
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W;
       ctx.stroke();
 
-      // Tail stripes + glowing cyan tip ring
       ctx.save();
       ctx.clip();
       ctx.strokeStyle = PALETTE.metalDark;
@@ -217,15 +385,14 @@
 
     function drawFeet(ctx, p) {
       ctx.save();
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W;
       ctx.lineJoin = 'round';
 
       const walk = p.footPhase;
-      const liftL = Math.max(0, Math.sin(walk)) * 7;
-      const liftR = Math.max(0, Math.sin(walk + Math.PI)) * 7;
+      const liftL = Math.max(0, Math.sin(walk)) * 7 * p.footStride;
+      const liftR = Math.max(0, Math.sin(walk + Math.PI)) * 7 * p.footStride;
 
-      // Left boot/paw
       ctx.save();
       ctx.translate(-23, -12 - liftL);
       roundRectPath(ctx, -15, -10, 30, 19, 9);
@@ -244,7 +411,6 @@
       ctx.stroke();
       ctx.restore();
 
-      // Right boot/paw
       ctx.save();
       ctx.translate(23, -12 - liftR);
       roundRectPath(ctx, -15, -10, 30, 19, 9);
@@ -267,29 +433,30 @@
     }
 
     function drawPaws(ctx, p) {
-      const swing = p.footPhase !== 0 ? Math.sin(p.footPhase) * 0.18 : Math.sin(p.bobPhase) * 0.04;
-      const perkLift = p.earPerk > 0.4 ? -4 : 0;
+      const swing =
+        p.footStride > 0.02
+          ? Math.sin(p.footPhase) * 0.18 * p.footStride
+          : Math.sin(p.bobPhase) * 0.04 * (p.bobAmp / 3);
+      const perkLift = Math.max(0, p.earPerk - 0.3) * -6;
 
       ctx.save();
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W * 0.85;
       ctx.lineJoin = 'round';
 
-      // Left little paw/sleeve peeking from cloak side
       ctx.save();
       ctx.translate(-48, -68 + perkLift);
       ctx.rotate(0.28 + swing);
-      capsulePath(ctx, -10, -8, 19, 26);
+      capsulePath(ctx, -10, -8, 21, 24);
       ctx.fillStyle = PALETTE.metalLight;
       ctx.fill();
       ctx.stroke();
       ctx.restore();
 
-      // Right little paw/sleeve peeking from cloak side
       ctx.save();
       ctx.translate(48, -68 + perkLift);
       ctx.rotate(-0.28 - swing);
-      capsulePath(ctx, -9, -8, 19, 26);
+      capsulePath(ctx, -11, -8, 21, 24);
       ctx.fillStyle = PALETTE.metalLight;
       ctx.fill();
       ctx.stroke();
@@ -316,7 +483,6 @@
       ctx.fillStyle = cachedTunicGrad;
       ctx.fill();
 
-      // Cloak folds & crisp Y-circuit trim (zero shadowBlur)
       ctx.save();
       ctx.clip();
 
@@ -333,7 +499,6 @@
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
-      // Soft outer halo stroke
       ctx.strokeStyle = PALETTE.circuit;
       ctx.globalAlpha = Math.min(0.45, 0.25 * glow);
       ctx.lineWidth = 13;
@@ -348,12 +513,10 @@
       ctx.lineTo(44, topY + 40);
       ctx.stroke();
 
-      // Main cyan piping
       ctx.globalAlpha = Math.min(1, 0.8 + 0.2 * glow);
       ctx.lineWidth = 6;
       ctx.stroke();
 
-      // Hem trim subtle glow
       ctx.globalAlpha = Math.min(0.75, 0.45 * glow);
       ctx.lineWidth = 3.5;
       ctx.beginPath();
@@ -361,7 +524,6 @@
       ctx.quadraticCurveTo(0, botY + 8, botW / 2 - 4, botY - 3);
       ctx.stroke();
 
-      // Core highlight + shoulder nodes
       ctx.strokeStyle = PALETTE.circuitCore;
       ctx.fillStyle = PALETTE.circuitCore;
       ctx.lineWidth = 2;
@@ -378,11 +540,10 @@
       ctx.arc(21, topY + 21, 3.2, 0, Math.PI * 2);
       ctx.fill();
 
-      // Traveling neck->hem pulse wave (for chat/petted/eating/banter HUD)
-      if (p.trimPulsePos >= 0 && p.trimPulsePos <= 1) {
+      if (p.trimPulseAlpha > 0.02) {
         const pulseY = topY + 8 + p.trimPulsePos * (botY - topY - 24);
         ctx.strokeStyle = PALETTE.circuitCore;
-        ctx.globalAlpha = 0.95;
+        ctx.globalAlpha = 0.95 * p.trimPulseAlpha;
         ctx.lineWidth = 5;
         ctx.beginPath();
         ctx.moveTo(-21, pulseY);
@@ -393,27 +554,26 @@
       }
       ctx.restore();
 
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W;
       ctx.lineJoin = 'round';
       ctx.stroke();
 
-      // Cozy cyber-collar + glowing cyan bell tag
       ctx.fillStyle = PALETTE.collarTop;
       roundRectPath(ctx, -37, -109, 74, 15, 7.5);
       ctx.fill();
       ctx.stroke();
 
       ctx.fillStyle = PALETTE.circuit;
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = 4.5;
       ctx.beginPath();
-      ctx.arc(0, -93, 7, 0, Math.PI * 2);
+      ctx.arc(0, -92, 8.2, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
       ctx.fillStyle = PALETTE.circuitCore;
       ctx.beginPath();
-      ctx.arc(-1.8, -95, 2.2, 0, Math.PI * 2);
+      ctx.arc(-2.2, -94.4, 2.5, 0, Math.PI * 2);
       ctx.fill();
 
       ctx.restore();
@@ -424,27 +584,26 @@
       const glow = Math.max(0.2, Math.min(1.4, p.circuitGlow));
 
       ctx.save();
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W;
       ctx.lineJoin = 'round';
 
-      // Left cat ear with cyber inner-ear LED accent
       ctx.save();
-      ctx.translate(-44, -190);
-      ctx.rotate(-0.24 - rot);
+      ctx.translate(-44, -189);
+      ctx.rotate(-0.26 - rot);
       ctx.beginPath();
-      ctx.moveTo(-20, 16);
-      ctx.quadraticCurveTo(-15, -28, -2, -40);
-      ctx.quadraticCurveTo(13, -30, 20, 14);
+      ctx.moveTo(-21, 16);
+      ctx.bezierCurveTo(-19, -18, -11, -38, -1, -38);
+      ctx.bezierCurveTo(9, -38, 17, -18, 21, 14);
       ctx.closePath();
       ctx.fillStyle = PALETTE.metalLight;
       ctx.fill();
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.moveTo(-10, 7);
-      ctx.quadraticCurveTo(-7, -17, 0, -25);
-      ctx.quadraticCurveTo(8, -17, 10, 7);
+      ctx.moveTo(-11, 7);
+      ctx.bezierCurveTo(-9, -11, -5, -23, 0, -23);
+      ctx.bezierCurveTo(5, -23, 9, -11, 11, 7);
       ctx.closePath();
       ctx.fillStyle = PALETTE.innerEar;
       ctx.fill();
@@ -454,28 +613,27 @@
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(-2, -14);
+      ctx.moveTo(-2, -13);
       ctx.lineTo(0, -4);
       ctx.stroke();
       ctx.restore();
 
-      // Right cat ear with cyber inner-ear LED accent
       ctx.save();
-      ctx.translate(44, -190);
-      ctx.rotate(0.24 + rot);
+      ctx.translate(44, -189);
+      ctx.rotate(0.26 + rot);
       ctx.beginPath();
-      ctx.moveTo(20, 16);
-      ctx.quadraticCurveTo(15, -28, 2, -40);
-      ctx.quadraticCurveTo(-13, -30, -20, 14);
+      ctx.moveTo(21, 16);
+      ctx.bezierCurveTo(19, -18, 11, -38, 1, -38);
+      ctx.bezierCurveTo(-9, -38, -17, -18, -21, 14);
       ctx.closePath();
       ctx.fillStyle = PALETTE.metalLight;
       ctx.fill();
       ctx.stroke();
 
       ctx.beginPath();
-      ctx.moveTo(10, 7);
-      ctx.quadraticCurveTo(7, -17, 0, -25);
-      ctx.quadraticCurveTo(-8, -17, -10, 7);
+      ctx.moveTo(11, 7);
+      ctx.bezierCurveTo(9, -11, 5, -23, 0, -23);
+      ctx.bezierCurveTo(-5, -23, -9, -11, -11, 7);
       ctx.closePath();
       ctx.fillStyle = PALETTE.innerEar;
       ctx.fill();
@@ -485,7 +643,7 @@
       ctx.lineWidth = 2.6;
       ctx.lineCap = 'round';
       ctx.beginPath();
-      ctx.moveTo(2, -14);
+      ctx.moveTo(2, -13);
       ctx.lineTo(0, -4);
       ctx.stroke();
       ctx.restore();
@@ -498,9 +656,8 @@
       ensureGradients(ctx);
       ctx.translate(0, -148);
 
-      // Temple audio-node side pods (subtle headphone/cyber-cat silhouette polish)
       ctx.fillStyle = PALETTE.podDark;
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W * 0.85;
       roundRectPath(ctx, -82, -12, 16, 30, 7);
       ctx.fill();
@@ -509,9 +666,8 @@
       ctx.fill();
       ctx.stroke();
 
-      // Main chibi rounded cat helmet
       ctx.fillStyle = cachedHeadGrad;
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = OUTLINE_W;
       ctx.lineJoin = 'round';
 
@@ -526,10 +682,9 @@
       ctx.closePath();
       ctx.fill();
 
-      // Helmet specular rim & seam shading (clipped)
       ctx.save();
       ctx.clip();
-      ctx.fillStyle = 'rgba(255, 255, 255, 0.28)';
+      ctx.fillStyle = PALETTE.helmetGlare;
       ctx.beginPath();
       ctx.ellipse(-26, -42, 26, 8, -0.22, 0, Math.PI * 2);
       ctx.fill();
@@ -547,16 +702,14 @@
 
       ctx.stroke();
 
-      // Sleek curved cat-visor faceplate
       ctx.fillStyle = cachedVisorGrad;
-      ctx.strokeStyle = OUTLINE;
+      ctx.strokeStyle = PALETTE.outline;
       ctx.lineWidth = 5.5;
       ctx.beginPath();
       ctx.ellipse(0, 4, 59, 41, 0, 0, Math.PI * 2);
       ctx.fill();
       ctx.stroke();
 
-      // Subtle inner bezel highlight + diagonal glass glare
       ctx.save();
       ctx.beginPath();
       ctx.ellipse(0, 4, 56, 38, 0, 0, Math.PI * 2);
@@ -577,7 +730,6 @@
       ctx.fill();
       ctx.restore();
 
-      // Subtle glowing LED cheek whiskers on visor edges
       ctx.save();
       ctx.strokeStyle = PALETTE.whisker;
       ctx.lineWidth = 2.4;
@@ -594,105 +746,118 @@
       ctx.stroke();
       ctx.restore();
 
-      // Expressive luminous eyes
       const eyeColor = getEyeColor(p.eyeHue, p.eyeBrightness);
-      const wideScale = p.eyeShape === 'wide' ? 1.18 : 1;
-      const eyeW = 19 * wideScale;
-      const eyeH = 34 * wideScale * Math.max(0.05, p.eyeOpen);
       const lx = p.eyeLookX * 6;
       const ly = p.eyeLookY * 4;
-      const resolvedShape =
-        p.happySquint > 0.5
-          ? 'squint'
-          : p.eyeShape === 'closed' || p.eyeOpen < 0.14
-            ? 'closed'
-            : p.eyeShape;
+
+      function drawSingleEyeShape(shapeName, alphaWeight) {
+        if (alphaWeight <= 0.02) return;
+        const resolved =
+          shapeName === 'normal' && p.happySquint > 0.5
+            ? 'squint'
+            : shapeName === 'normal' && p.eyeOpen < 0.14
+              ? 'closed'
+              : shapeName;
+        const wideScale = resolved === 'wide' ? 1.16 : 1;
+        const eyeW = 22 * wideScale;
+        const eyeH = 33 * wideScale * Math.max(0.05, p.eyeOpen);
+
+        ctx.save();
+        if (resolved === 'squint') {
+          const lift = 9 * Math.max(0.35, p.happySquint);
+          ctx.globalAlpha = alphaWeight;
+          ctx.strokeStyle = eyeColor;
+          ctx.lineWidth = 6;
+          ctx.lineCap = 'round';
+          ctx.lineJoin = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-36 + lx, 5 + ly);
+          ctx.quadraticCurveTo(-26 + lx, 5 - lift + ly, -15 + lx, 5 + ly);
+          ctx.moveTo(15 + lx, 5 + ly);
+          ctx.quadraticCurveTo(26 + lx, 5 - lift + ly, 36 + lx, 5 + ly);
+          ctx.stroke();
+        } else if (resolved === 'heart') {
+          ctx.globalAlpha = alphaWeight;
+          ctx.fillStyle = eyeColor;
+          for (let s = -1; s <= 1; s += 2) {
+            const hx = s * 23 + lx;
+            const hy = -2 + ly;
+            ctx.beginPath();
+            ctx.moveTo(hx, hy + 10);
+            ctx.bezierCurveTo(hx - 14, hy - 2, hx - 12, hy - 14, hx, hy - 5);
+            ctx.bezierCurveTo(hx + 12, hy - 14, hx + 14, hy - 2, hx, hy + 10);
+            ctx.fill();
+          }
+        } else if (resolved === 'spinner') {
+          ctx.globalAlpha = alphaWeight;
+          ctx.strokeStyle = eyeColor;
+          ctx.lineWidth = 5;
+          ctx.lineCap = 'round';
+          const a = p.spinnerPhase;
+          ctx.beginPath();
+          ctx.arc(-22 + lx, -2 + ly, 11, a, a + Math.PI * 1.35);
+          ctx.stroke();
+          ctx.beginPath();
+          ctx.arc(22 + lx, -2 + ly, 11, -a, -a + Math.PI * 1.35);
+          ctx.stroke();
+        } else if (resolved === 'closed') {
+          ctx.globalAlpha = alphaWeight;
+          ctx.strokeStyle = eyeColor;
+          ctx.lineWidth = 5.5;
+          ctx.lineCap = 'round';
+          ctx.beginPath();
+          ctx.moveTo(-35 + lx, 2 + ly);
+          ctx.lineTo(-16 + lx, 2 + ly);
+          ctx.moveTo(16 + lx, 2 + ly);
+          ctx.lineTo(35 + lx, 2 + ly);
+          ctx.stroke();
+        } else {
+          ctx.fillStyle = eyeColor;
+          ctx.globalAlpha = alphaWeight * Math.min(0.32, 0.24 * p.eyeBrightness);
+          capsulePath(ctx, -36.5 + lx, -4.5 + ly - eyeH / 2, eyeW + 7, eyeH + 7);
+          ctx.fill();
+          capsulePath(ctx, 7.5 + lx, -4.5 + ly - eyeH / 2, eyeW + 7, eyeH + 7);
+          ctx.fill();
+
+          ctx.globalAlpha = alphaWeight;
+          capsulePath(ctx, -33 + lx, -1 + ly - eyeH / 2, eyeW, eyeH);
+          ctx.fill();
+          capsulePath(ctx, 11 + lx, -1 + ly - eyeH / 2, eyeW, eyeH);
+          ctx.fill();
+
+          if (eyeH > 14) {
+            ctx.fillStyle = PALETTE.eyeCatchlight;
+            ctx.beginPath();
+            ctx.ellipse(-27 + lx, -1 + ly - eyeH * 0.22, 4.4, 5.2, 0, 0, Math.PI * 2);
+            ctx.ellipse(17 + lx, -1 + ly - eyeH * 0.22, 4.4, 5.2, 0, 0, Math.PI * 2);
+            ctx.fill();
+            ctx.beginPath();
+            ctx.arc(-17.5 + lx, 3 + ly + eyeH * 0.16, 2.2, 0, Math.PI * 2);
+            ctx.arc(26.5 + lx, 3 + ly + eyeH * 0.16, 2.2, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+        ctx.restore();
+      }
 
       ctx.save();
-      if (resolvedShape === 'squint') {
-        ctx.strokeStyle = eyeColor;
-        ctx.lineWidth = 6;
-        ctx.lineCap = 'round';
-        ctx.lineJoin = 'round';
-        ctx.beginPath();
-        ctx.moveTo(-36 + lx, 5 + ly);
-        ctx.quadraticCurveTo(-26 + lx, -9 + ly, -15 + lx, 5 + ly);
-        ctx.moveTo(15 + lx, 5 + ly);
-        ctx.quadraticCurveTo(26 + lx, -9 + ly, 36 + lx, 5 + ly);
-        ctx.stroke();
-      } else if (resolvedShape === 'heart') {
-        ctx.fillStyle = eyeColor;
-        for (let s = -1; s <= 1; s += 2) {
-          const hx = s * 23 + lx;
-          const hy = -2 + ly;
-          ctx.beginPath();
-          ctx.moveTo(hx, hy + 10);
-          ctx.bezierCurveTo(hx - 14, hy - 2, hx - 12, hy - 14, hx, hy - 5);
-          ctx.bezierCurveTo(hx + 12, hy - 14, hx + 14, hy - 2, hx, hy + 10);
-          ctx.fill();
-        }
-      } else if (resolvedShape === 'spinner') {
-        ctx.strokeStyle = eyeColor;
-        ctx.lineWidth = 5;
-        ctx.lineCap = 'round';
-        const a = p.spinnerPhase;
-        ctx.beginPath();
-        ctx.arc(-22 + lx, -2 + ly, 11, a, a + Math.PI * 1.35);
-        ctx.stroke();
-        ctx.beginPath();
-        ctx.arc(22 + lx, -2 + ly, 11, -a, -a + Math.PI * 1.35);
-        ctx.stroke();
-      } else if (resolvedShape === 'closed') {
-        ctx.strokeStyle = eyeColor;
-        ctx.lineWidth = 5.5;
-        ctx.lineCap = 'round';
-        ctx.beginPath();
-        ctx.moveTo(-35 + lx, 2 + ly);
-        ctx.lineTo(-16 + lx, 2 + ly);
-        ctx.moveTo(16 + lx, 2 + ly);
-        ctx.lineTo(35 + lx, 2 + ly);
-        ctx.stroke();
+      if (p.eyeCrossfade < 1 && p.prevEyeShape !== p.eyeShape) {
+        drawSingleEyeShape(p.prevEyeShape, 1 - p.eyeCrossfade);
+        drawSingleEyeShape(p.eyeShape, p.eyeCrossfade);
       } else {
-        // Soft eye halo (zero shadowBlur)
-        ctx.fillStyle = eyeColor;
-        ctx.globalAlpha = Math.min(0.32, 0.24 * p.eyeBrightness);
-        capsulePath(ctx, -34.5 + lx, -6 + ly - eyeH / 2, eyeW + 7, eyeH + 7);
-        ctx.fill();
-        capsulePath(ctx, 8.5 + lx, -6 + ly - eyeH / 2, eyeW + 7, eyeH + 7);
-        ctx.fill();
-
-        // Crisp eye capsules
-        ctx.globalAlpha = 1;
-        capsulePath(ctx, -31 + lx, -2.5 + ly - eyeH / 2, eyeW, eyeH);
-        ctx.fill();
-        capsulePath(ctx, 12 + lx, -2.5 + ly - eyeH / 2, eyeW, eyeH);
-        ctx.fill();
-
-        // Dual catchlights for lively expression
-        if (eyeH > 14) {
-          ctx.fillStyle = 'rgba(255, 255, 236, 0.85)';
-          ctx.beginPath();
-          ctx.ellipse(-25 + lx, -2.5 + ly - eyeH * 0.24, 3.6, 5, 0, 0, Math.PI * 2);
-          ctx.ellipse(18 + lx, -2.5 + ly - eyeH * 0.24, 3.6, 5, 0, 0, Math.PI * 2);
-          ctx.fill();
-          ctx.beginPath();
-          ctx.arc(-18 + lx, 3 + ly + eyeH * 0.16, 1.8, 0, Math.PI * 2);
-          ctx.arc(25 + lx, 3 + ly + eyeH * 0.16, 1.8, 0, Math.PI * 2);
-          ctx.fill();
-        }
+        drawSingleEyeShape(p.eyeShape, 1);
       }
 
       if (p.blush > 0.05) {
         ctx.globalAlpha = Math.min(1, p.blush);
         ctx.fillStyle = PALETTE.blush;
         ctx.beginPath();
-        ctx.ellipse(-39, 20, 8.5, 4.2, 0, 0, Math.PI * 2);
-        ctx.ellipse(39, 20, 8.5, 4.2, 0, 0, Math.PI * 2);
+        ctx.ellipse(-38, 18, 9.5, 4.6, 0, 0, Math.PI * 2);
+        ctx.ellipse(38, 18, 9.5, 4.6, 0, 0, Math.PI * 2);
         ctx.fill();
       }
       ctx.restore();
 
-      // Cute Cybercat mouth (:3 idle/happy, 'o' talking/eating, '-' sleeping)
       ctx.save();
       if (p.mouthOpen > 0.24) {
         const mh = 8 + p.mouthOpen * 10;
@@ -700,26 +865,26 @@
         ctx.fillStyle = PALETTE.mouthInner;
         ctx.strokeStyle = PALETTE.mouth;
         ctx.lineWidth = 3;
-        capsulePath(ctx, -mw / 2, 24 - mh / 2 + 1, mw, mh);
+        capsulePath(ctx, -mw / 2, 23 - mh / 2 + 1, mw, mh);
         ctx.fill();
         ctx.stroke();
-      } else if (p.eyeOpen < 0.14) {
+      } else if (p.eyeShape === 'closed' || p.eyeOpen < 0.14) {
         ctx.strokeStyle = PALETTE.mouth;
         ctx.lineWidth = 3.2;
         ctx.lineCap = 'round';
         ctx.beginPath();
-        ctx.moveTo(-6, 25);
-        ctx.lineTo(6, 25);
+        ctx.moveTo(-6, 24);
+        ctx.lineTo(6, 24);
         ctx.stroke();
       } else {
         ctx.strokeStyle = PALETTE.mouth;
-        ctx.lineWidth = 3.6;
+        ctx.lineWidth = 3.4;
         ctx.lineCap = 'round';
         ctx.lineJoin = 'round';
         ctx.beginPath();
-        ctx.moveTo(-9.5, 22);
-        ctx.quadraticCurveTo(-4.8, 28.5, 0, 23);
-        ctx.quadraticCurveTo(4.8, 28.5, 9.5, 22);
+        ctx.moveTo(-8.5, 20.5);
+        ctx.quadraticCurveTo(-4.2, 26.5, 0, 21.5);
+        ctx.quadraticCurveTo(4.2, 26.5, 8.5, 20.5);
         ctx.stroke();
       }
       ctx.restore();
@@ -736,6 +901,8 @@
       renderParams.facing = opts.facing ?? params.facing;
       renderParams.eyeOpen = params.eyeOpen;
       renderParams.eyeShape = params.eyeShape;
+      renderParams.prevEyeShape = params.prevEyeShape;
+      renderParams.eyeCrossfade = params.eyeCrossfade;
       renderParams.spinnerPhase = params.spinnerPhase;
       renderParams.happySquint = params.happySquint;
       renderParams.eyeLookX = params.eyeLookX;
@@ -748,8 +915,11 @@
       renderParams.tailWag = params.tailWag;
       renderParams.circuitGlow = params.circuitGlow;
       renderParams.trimPulsePos = params.trimPulsePos;
+      renderParams.trimPulseAlpha = params.trimPulseAlpha;
       renderParams.trimFlash = params.trimFlash;
       renderParams.footPhase = params.footPhase;
+      renderParams.footStride = params.footStride;
+      renderParams.turnHop = params.turnHop;
       renderParams.squash = params.squash;
       renderParams.blush = params.blush;
 
@@ -758,14 +928,18 @@
       }
 
       const scale = opts.scale ?? 1;
+      const safeFacing =
+        Math.abs(renderParams.facing) < 0.08
+          ? 0.08 * (renderParams.facing >= 0 ? 1 : -1)
+          : renderParams.facing;
 
       ctx.save();
       ctx.translate(opts.x ?? 0, opts.y ?? 0);
-      ctx.scale(renderParams.facing * scale, scale);
+      ctx.scale(safeFacing * scale, scale);
 
       drawShadow(ctx);
 
-      const bob = Math.sin(renderParams.bobPhase) * renderParams.bobAmp;
+      const bob = Math.sin(renderParams.bobPhase) * renderParams.bobAmp + renderParams.turnHop;
       ctx.translate(0, -bob);
 
       ctx.save();
@@ -788,29 +962,30 @@
       ctx.restore();
     }
 
-    function lerpTowards(targets, dtMs, speed = 12) {
-      const alpha = 1 - Math.exp(-speed * Math.max(0, dtMs) / 1000);
-      if (typeof targets.bodyScaleX === 'number') params.bodyScaleX += (targets.bodyScaleX - params.bodyScaleX) * alpha;
-      if (typeof targets.bodyScaleY === 'number') params.bodyScaleY += (targets.bodyScaleY - params.bodyScaleY) * alpha;
-      if (typeof targets.tilt === 'number') params.tilt += (targets.tilt - params.tilt) * alpha;
-      if (typeof targets.eyeOpen === 'number') params.eyeOpen += (targets.eyeOpen - params.eyeOpen) * alpha;
-      if (typeof targets.eyeLookX === 'number') params.eyeLookX += (targets.eyeLookX - params.eyeLookX) * alpha;
-      if (typeof targets.eyeLookY === 'number') params.eyeLookY += (targets.eyeLookY - params.eyeLookY) * alpha;
-      if (typeof targets.mouthOpen === 'number') params.mouthOpen += (targets.mouthOpen - params.mouthOpen) * alpha;
-      if (typeof targets.earPerk === 'number') params.earPerk += (targets.earPerk - params.earPerk) * alpha;
-      if (typeof targets.circuitGlow === 'number') params.circuitGlow += (targets.circuitGlow - params.circuitGlow) * alpha;
-      if (typeof targets.squash === 'number') params.squash += (targets.squash - params.squash) * alpha;
-      if (typeof targets.blush === 'number') params.blush += (targets.blush - params.blush) * alpha;
-      if (typeof targets.trimFlash === 'number') params.trimFlash += (targets.trimFlash - params.trimFlash) * alpha;
+    function isTransitioning() {
+      return (
+        turnActive ||
+        params.eyeCrossfade < 1 ||
+        Math.abs(params.squashVel) > 0.04 ||
+        Math.abs(params.earPerk - targets.earPerk) > 0.03 ||
+        Math.abs(params.eyeOpen - targets.eyeOpen) > 0.03 ||
+        Math.abs(params.eyeLookX - targets.eyeLookX) > 0.03 ||
+        Math.abs(params.eyeLookY - targets.eyeLookY) > 0.03 ||
+        Math.abs(params.tilt - (params.reducedMotion ? 0 : targets.tilt)) > 0.01 ||
+        Math.abs(params.bodyScaleY - targets.bodyScaleY) > 0.01 ||
+        Math.abs(params.mouthOpen - targets.mouthOpen) > 0.03 ||
+        Math.abs(params.blush - targets.blush) > 0.03
+      );
     }
 
     return {
       params,
+      targets,
+      setTargets,
+      setParams,
+      update,
       draw,
-      setParams(next) {
-        Object.assign(params, next);
-      },
-      lerpTowards,
+      isTransitioning,
       measure() {
         return {
           width: 180,

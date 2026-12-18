@@ -38,7 +38,7 @@ const CONFIG = {
   clickMaxMs: 300,
   doubleClickMaxMs: 300,
   doubleClickMaxDistPx: 20,
-  singleClickDelayMs: 250,
+  singleClickDelayMs: 210,
   petMinMs: 400,
   petMaxMs: 3000,
   petMaxDragDistPx: 100,
@@ -65,7 +65,7 @@ const CONFIG = {
   },
 };
 
-const PET_DEFAULT_SIZE = 76;
+const PET_DEFAULT_SIZE = 88;
 
 const PALETTE = {
   outline: '#0f172a',
@@ -141,9 +141,12 @@ function createRuntimePet(saved = {}, index = 0) {
     bobPhaseMs: Math.random() * Math.PI * 2,
     tailPhase: Math.random() * Math.PI * 2,
     footPhase: 0,
-    blinkTimerMs: 2500 + Math.random() * 2500,
+    blinkTimerMs: 3000 + Math.random() * 4000,
     blinkProgressMs: 0,
     isBlinking: false,
+    doubleBlinkPending: false,
+    currentWalkSpeedPx: 80,
+    dragVelX: 0,
     earTwitchTimerMs: 4000 + Math.random() * 4000,
     earTwitchUntil: 0,
     gameFlashUntil: 0,
@@ -260,7 +263,7 @@ function runCyberCatBenchmark() {
   if (!bctx) return null;
   const t0 = performance.now();
   for (let i = 0; i < 1000; i += 1) {
-    pet.model.draw(bctx, { x: 100, y: 245, scale: 0.32, facing: 1 });
+    pet.model.draw(bctx, { x: 100, y: 245, scale: 0.37, facing: 1 });
   }
   const elapsed = performance.now() - t0;
   lastBenchMsPerPet = Math.round((elapsed / 1000) * 1000) / 1000;
@@ -280,7 +283,7 @@ async function refreshDebugOverlay() {
     ? `app=${snap.lastProbeResult.activeApp || 'null'} fs=${snap.lastProbeResult.isFullscreen} mtg=${snap.lastProbeResult.isMeeting} idle=${snap.lastProbeResult.isIdle} (${snap.lastProbeResult.confidence})`
     : 'none';
   debugOverlay.textContent =
-    `FPS: ${diagLastFps} | Frame: ${diagLastFrameMs}ms | DPR: ${snap.dpr}\n` +
+    `FPS: ${diagLastFps} (${getFpsPromotionReason()}) | Frame: ${diagLastFrameMs}ms | DPR: ${snap.dpr}\n` +
     `Draw/s: ${diagLastDrawCallsPerSec} | Bench: ${lastBenchMsPerPet ?? '--'}ms/pet\n` +
     `CPU: ${snap.lastTreeCpuPercent ?? '--'}% | RAM: ${snap.lastWorkingSetMb ?? '--'}MB\n` +
     `Pets: ${petStr}\n` +
@@ -624,6 +627,7 @@ const states = {
       const dist = Math.hypot(dx, dy);
       const moodSpeed = pet.stats.mood < 30 ? CONFIG.walkSpeed * 0.7 : CONFIG.walkSpeed;
       const effectiveSpeed = moodSpeed * (currentTimeInfo.speedMult || 1);
+      pet.currentWalkSpeedPx = effectiveSpeed;
       const step = (effectiveSpeed * dtMs) / 1000;
 
       if (dist <= step || dist === 0) {
@@ -1021,7 +1025,7 @@ function resizeCanvas() {
     positionChatBubble();
   }
   if (activeProactiveBubble) {
-    positionProactiveBubble();
+    positionProactiveBubble({ force: true });
   }
 }
 
@@ -1182,7 +1186,7 @@ function positionBubbleElement(
   bubbleEl,
   tailEl,
   pet,
-  { fallbackWidth, fallbackHeight, gap, minTailOffset, maxWidthOverride = null }
+  { fallbackWidth, fallbackHeight, gap, minTailOffset, maxWidthOverride = null, force = true }
 ) {
   const anchorPet = pet || getActiveChatPet();
   if (!anchorPet) return;
@@ -1190,6 +1194,9 @@ function positionBubbleElement(
   const visTop = visibleBounds ? visibleBounds.top : 0;
   const visRight = visibleBounds ? visibleBounds.right : cachedViewportW;
   const visBottom = visibleBounds ? visibleBounds.bottom : cachedViewportH;
+  const anchorKey = `${Math.round(anchorPet.x)}|${Math.round(anchorPet.y)}|${anchorPet.facing}|${visLeft}|${visTop}|${visRight}|${visBottom}|${maxWidthOverride || ''}`;
+  if (!force && bubbleEl._lastAnchorKey === anchorKey) return;
+  bubbleEl._lastAnchorKey = anchorKey;
   const margin = 8;
 
   const maxAvailWidth = Math.max(160, visRight - visLeft - margin * 2);
@@ -1236,11 +1243,14 @@ function positionBubbleElement(
   bubbleEl.style.top = `${Math.round(top)}px`;
   bubbleEl.style.bottom = 'auto';
 
-  const tailX = Math.min(
-    Math.max(minTailOffset, petCenterX - clampedLeft),
-    bubbleWidth - minTailOffset
+  const tailX = Math.round(
+    Math.min(
+      Math.max(minTailOffset, petCenterX - clampedLeft),
+      bubbleWidth - minTailOffset
+    )
   );
-  tailEl.style.left = `${Math.round(tailX)}px`;
+  bubbleEl.style.setProperty('--tail-x', `${tailX}px`);
+  tailEl.style.left = `${tailX}px`;
 }
 
 function positionChatBubble() {
@@ -1249,10 +1259,11 @@ function positionChatBubble() {
     fallbackHeight: 180,
     gap: 14,
     minTailOffset: 18,
+    force: true,
   });
 }
 
-function positionProactiveBubble() {
+function positionProactiveBubble({ force = false } = {}) {
   const pet = getPetRuntimeById(activeProactiveBubble?.petId) || getActiveChatPet();
   positionBubbleElement(proactiveBubble, proactiveTail, pet, {
     fallbackWidth: 190,
@@ -1260,13 +1271,19 @@ function positionProactiveBubble() {
     gap: 10,
     minTailOffset: 14,
     maxWidthOverride: 200,
+    force,
   });
 }
 
-function appendMessageElement(role, text) {
+function createMessageElement(role, text) {
   const msgEl = document.createElement('div');
   msgEl.className = `chat-msg ${role}`;
   msgEl.textContent = text;
+  return msgEl;
+}
+
+function appendMessageElement(role, text) {
+  const msgEl = createMessageElement(role, text);
   chatMessagesEl.appendChild(msgEl);
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   if (chatOpen) {
@@ -1457,7 +1474,7 @@ function getReply(userText, context, { onToken, onDone, onError, signal } = {}) 
   });
 }
 
-function positionBanterBubble() {
+function positionBanterBubble({ force = false } = {}) {
   if (!activeBanterBubble || !banterBubble) return;
   const pet = getPetRuntimeById(activeBanterBubble.petId) || getActiveChatPet();
   positionBubbleElement(banterBubble, banterTail, pet, {
@@ -1466,6 +1483,7 @@ function positionBanterBubble() {
     gap: 10,
     minTailOffset: 14,
     maxWidthOverride: 200,
+    force,
   });
 }
 
@@ -1500,7 +1518,7 @@ function showBanterReplyBubble({ petId, text, durationMs = CONFIG.banterAutoDism
   banterTextEl.textContent = text;
   banterBubble.classList.add('open');
   banterBubble.classList.remove('visible');
-  positionBanterBubble();
+  positionBanterBubble({ force: true });
   void banterBubble.offsetWidth;
   banterBubble.classList.add('visible');
   window.AudioManager?.play('banter');
@@ -1679,7 +1697,7 @@ function showProactiveBubble({
   proactiveTextEl.textContent = text;
   proactiveBubble.classList.add('open');
   proactiveBubble.classList.remove('visible');
-  positionProactiveBubble();
+  positionProactiveBubble({ force: true });
   void proactiveBubble.offsetWidth;
   proactiveBubble.classList.add('visible');
 
@@ -1950,6 +1968,7 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
   let wasAborted = false;
   let hadError = false;
   let petMsgEl = null;
+  let lastMsgListHeight = 0;
 
   function finalizeStreamMessage() {
     typewriterTimerId = null;
@@ -1992,6 +2011,11 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
       displayedLen = Math.min(streamBuffer.length, displayedLen + step);
       petMsgEl.textContent = streamBuffer.slice(0, displayedLen);
       chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+      const curMsgListHeight = chatMessagesEl.offsetHeight;
+      if (curMsgListHeight !== lastMsgListHeight) {
+        lastMsgListHeight = curMsgListHeight;
+        positionChatBubble();
+      }
       const delay = backlog > 24 ? 10 : CONFIG.typewriterCharMs;
       typewriterTimerId = setTimeout(pumpTypewriter, delay);
       return;
@@ -2007,6 +2031,7 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
     if (!petMsgEl) {
       chatTypingEl.classList.remove('active');
       petMsgEl = appendMessageElement('pet', '');
+      lastMsgListHeight = chatMessagesEl.offsetHeight;
     }
   }
 
@@ -2347,14 +2372,24 @@ async function triggerAbsenceGreeting(pet, elapsedMs) {
   });
 }
 
-function renderChatHistoryForPet(pet) {
-  chatMessagesEl.innerHTML = '';
-  if (!pet) return;
+function renderChatHistoryForPet(pet, { skipPosition = false } = {}) {
+  if (!pet) {
+    chatMessagesEl.replaceChildren();
+    return;
+  }
+  const fragment = document.createDocumentFragment();
   for (const msg of pet.recentMessages) {
     const content = msg.content ?? msg.text;
     if (!content) continue;
     if (msg.role === 'user' || msg.role === 'pet') {
-      appendMessageElement(msg.role, content);
+      fragment.appendChild(createMessageElement(msg.role, content));
+    }
+  }
+  chatMessagesEl.replaceChildren(fragment);
+  if (!skipPosition) {
+    chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
+    if (chatOpen) {
+      positionChatBubble();
     }
   }
 }
@@ -2375,7 +2410,7 @@ async function openChat(targetPet = getActiveChatPet()) {
   pet.lastEngagedAt = Date.now();
 
   if (chatOpen && !switchingPet) {
-    chatInput.focus();
+    chatInput.focus({ preventScroll: true });
     return;
   }
 
@@ -2395,22 +2430,46 @@ async function openChat(targetPet = getActiveChatPet()) {
   const wasOpen = chatOpen;
   chatOpen = true;
 
+  let chatModePromise = null;
   if (!wasOpen) {
-    // Capture whole window first, resize upward, then render bubble to avoid resize flicker
+    // Capture mouse and request window focus without delaying the entry transition
     window.petAPI.setMouseCapture(true);
-    await window.petAPI.setChatMode(true);
-    if (!chatOpen) return;
-    resizeCanvas();
+    chatModePromise = window.petAPI.setChatMode(true);
+    if (cachedViewportW !== window.innerWidth || cachedViewportH !== window.innerHeight) {
+      resizeCanvas();
+    }
   }
 
-  setState(pet, 'chat');
-  renderChatHistoryForPet(pet);
+  if (pet.current !== 'react') {
+    setState(pet, 'chat');
+  }
+  renderChatHistoryForPet(pet, { skipPosition: true });
   updateStatHeader();
 
+  if (!wasOpen) {
+    const visLeft = visibleBounds ? visibleBounds.left : 0;
+    const visRight = visibleBounds ? visibleBounds.right : cachedViewportW;
+    const estWidth = Math.min(300, Math.max(160, visRight - visLeft - 16));
+    const petCenterX = getPetWorldAnchor(pet, 'anchorHead').x;
+    const estLeft = Math.min(
+      Math.max(visLeft + 8, petCenterX - estWidth / 2),
+      Math.max(visLeft + 8, visRight - estWidth - 8)
+    );
+    const estTailX = Math.round(Math.min(Math.max(18, petCenterX - estLeft), estWidth - 18));
+    chatBubble.style.setProperty('--tail-x', `${estTailX}px`);
+    chatBubble.classList.toggle('below', pet.y + pet.height / 2 < cachedViewportH / 2);
+  }
+
+  uiTransitionUntil = performance.now() + 260;
   chatBubble.classList.add('open');
   positionChatBubble();
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
-  chatInput.focus();
+
+  if (chatModePromise) {
+    await chatModePromise;
+    if (!chatOpen) return;
+  }
+  chatInput.focus({ preventScroll: true });
 
   if (!pet.hasGreetedAbsence && pet.sessionAbsenceMs > CONFIG.absenceGreetingThresholdMs) {
     pet.hasGreetedAbsence = true;
@@ -2438,10 +2497,8 @@ async function closeChat() {
   if (activePet) {
     activePet.wokeFromSleep = false;
   }
+  uiTransitionUntil = performance.now() + 200;
   chatBubble.classList.remove('open');
-
-  await window.petAPI.setChatMode(false);
-  resizeCanvas();
 
   for (const pet of runtimePets) {
     if (pet.current === 'chat') {
@@ -2456,6 +2513,11 @@ async function closeChat() {
   }
   document.body.classList.toggle('pet-hover', Boolean(hoveredPetId) || snackHover);
   updateMouseCapture();
+
+  await window.petAPI.setChatMode(false);
+  if (cachedViewportW !== window.innerWidth || cachedViewportH !== window.innerHeight) {
+    resizeCanvas();
+  }
 }
 
 function onPetClicked(targetPet = getActiveChatPet()) {
@@ -2763,8 +2825,9 @@ function drawHungerThoughtBubble(pet, context) {
     return;
   }
 
-  const bx = Math.round(pet.x + pet.width / 2 + 16);
-  const by = Math.round(pet.y + pet.currentBobOffset - 18);
+  const headAnchor = getPetWorldAnchor(pet, 'anchorHead');
+  const bx = Math.round(headAnchor.x + pet.width * 0.24);
+  const by = Math.round(headAnchor.y + pet.currentBobOffset - 14);
 
   context.save();
   // Little thought dots leading to bubble
@@ -2829,15 +2892,15 @@ function drawSnack(context) {
 }
 
 const STATE_MODEL_PARAMS = {
-  idle:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.05, tailWag: 0.65, circuitGlow: 0.95, squash: 0,    blush: 0,    tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0,    mouthOpen: 0 },
-  walk:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.25, tailWag: 0.95, circuitGlow: 1.05, squash: 0,    blush: 0,    tilt: 0.04,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.45, mouthOpen: 0 },
-  look:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.4,  tailWag: 0.7,  circuitGlow: 1.0,  squash: 0,    blush: 0,    tilt: 0.02,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.6,  mouthOpen: 0 },
-  sleep:   { eyeOpen: 0,    happySquint: 0, earPerk: -0.9, tailWag: 0.1,  circuitGlow: 0.35, squash: 0.05, blush: 0,    tilt: 0,     bodyScaleX: 1.03, bodyScaleY: 0.96, eyeLookX: 0,    mouthOpen: 0 },
-  chat:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.6,  tailWag: 0.85, circuitGlow: 1.15, squash: 0,    blush: 0.2,  tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.25, mouthOpen: 0.15 },
-  carried: { eyeOpen: 1,    happySquint: 0, earPerk: -0.6, tailWag: 0.4,  circuitGlow: 0.9,  squash: 0,    blush: 0,    tilt: -0.14, bodyScaleX: 0.96, bodyScaleY: 1.05, eyeLookX: 0,    mouthOpen: 0.2 },
-  react:   { eyeOpen: 1,    happySquint: 0, earPerk: 1.0,  tailWag: 1.1,  circuitGlow: 1.35, squash: 0,    blush: 0.25, tilt: 0.06,  bodyScaleX: 0.94, bodyScaleY: 1.08, eyeLookX: 0.2,  mouthOpen: 0.35 },
-  petted:  { eyeOpen: 0.2,  happySquint: 1, earPerk: 0.5,  tailWag: 1.2,  circuitGlow: 1.3,  squash: 0.75, blush: 0.85, tilt: 0,     bodyScaleX: 1.05, bodyScaleY: 0.95, eyeLookX: 0,    mouthOpen: 0.1 },
-  eating:  { eyeOpen: 0.95, happySquint: 0, earPerk: 0.75, tailWag: 1.1,  circuitGlow: 1.35, squash: 0.15, blush: 0.45, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.35, mouthOpen: 0.65 },
+  idle:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.05, tailWag: 0.65, circuitGlow: 0.95, squash: 0,    blush: 0.26, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0,    mouthOpen: 0 },
+  walk:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.25, tailWag: 0.95, circuitGlow: 1.05, squash: 0,    blush: 0.3,  tilt: 0.04,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.45, mouthOpen: 0 },
+  look:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.4,  tailWag: 0.7,  circuitGlow: 1.0,  squash: 0,    blush: 0.32, tilt: 0.02,  bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.6,  mouthOpen: 0 },
+  sleep:   { eyeOpen: 0,    happySquint: 0, earPerk: -0.9, tailWag: 0.1,  circuitGlow: 0.35, squash: 0.05, blush: 0.18, tilt: 0,     bodyScaleX: 1.03, bodyScaleY: 0.96, eyeLookX: 0,    mouthOpen: 0 },
+  chat:    { eyeOpen: 1,    happySquint: 0, earPerk: 0.6,  tailWag: 0.85, circuitGlow: 1.15, squash: 0,    blush: 0.45, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.25, mouthOpen: 0.15 },
+  carried: { eyeOpen: 1,    happySquint: 0, earPerk: -0.6, tailWag: 0.4,  circuitGlow: 0.9,  squash: 0,    blush: 0.2,  tilt: -0.14, bodyScaleX: 0.96, bodyScaleY: 1.05, eyeLookX: 0,    mouthOpen: 0.2 },
+  react:   { eyeOpen: 1,    happySquint: 0, earPerk: 1.0,  tailWag: 1.1,  circuitGlow: 1.35, squash: 0,    blush: 0.55, tilt: 0.06,  bodyScaleX: 0.94, bodyScaleY: 1.08, eyeLookX: 0.2,  mouthOpen: 0.35 },
+  petted:  { eyeOpen: 0.2,  happySquint: 1, earPerk: 0.5,  tailWag: 1.2,  circuitGlow: 1.3,  squash: 0.75, blush: 0.92, tilt: 0,     bodyScaleX: 1.05, bodyScaleY: 0.95, eyeLookX: 0,    mouthOpen: 0.1 },
+  eating:  { eyeOpen: 0.95, happySquint: 0, earPerk: 0.75, tailWag: 1.1,  circuitGlow: 1.35, squash: 0.15, blush: 0.58, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.35, mouthOpen: 0.65 },
 };
 
 const syncTargetsScratch = {
@@ -2872,7 +2935,7 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
       : state === 'react'
         ? 'wide'
         : state === 'petted'
-          ? pet.traits.clingy > 50
+          ? pet.stats.mood > 80 || pet.traits.clingy > 60
             ? 'heart'
             : 'squint'
           : 'normal';
@@ -2882,7 +2945,7 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
   } else if (groggy && state !== 'sleep') {
     eyeOpen = 0.4;
   } else if (!reduced && pet.isBlinking && state !== 'sleep' && state !== 'petted') {
-    const t = pet.blinkProgressMs / 130;
+    const t = pet.blinkProgressMs / 120;
     eyeOpen = Math.max(0.08, Math.abs(Math.cos(t * Math.PI)) * preset.eyeOpen);
   }
 
@@ -2923,69 +2986,79 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
     }
   }
 
-  // Mirror-safe gaze: positive eyeLookX is always forward in pet.facing direction
+  // Mirror-safe gaze with 10px dead zone around head center to prevent jitter
   let eyeLookX = preset.eyeLookX;
   let eyeLookY = 0;
   if (lastCursor && state !== 'sleep' && state !== 'petted') {
     const cx = pet.x + pet.width / 2;
     const cy = pet.y + pet.height / 2;
-    const dxLocal = (lastCursor.x - cx) * pet.facing;
-    const dyLocal = lastCursor.y - cy;
-    eyeLookX = Math.max(-1, Math.min(1, dxLocal / 90));
-    eyeLookY = Math.max(-1, Math.min(1, dyLocal / 90));
+    const rawDx = (lastCursor.x - cx) * pet.facing;
+    const rawDy = lastCursor.y - cy;
+    const dxDead = Math.abs(rawDx) < 10 ? 0 : rawDx - Math.sign(rawDx) * 10;
+    const dyDead = Math.abs(rawDy) < 10 ? 0 : rawDy - Math.sign(rawDy) * 10;
+    eyeLookX = Math.max(-1, Math.min(1, dxDead / 90));
+    eyeLookY = Math.max(-1, Math.min(1, dyDead / 90));
   }
 
   let tilt = preset.tilt;
-  if (state === 'petted') {
+  if (state === 'carried') {
+    tilt = Math.max(-0.22, Math.min(0.22, -(pet.dragVelX || 0) * 0.0005 * pet.facing));
+  } else if (state === 'petted') {
     tilt = pet.petRockAngle;
   } else if (pet.reactTiltUntil > wallNowMs) {
     tilt = 0.06;
   }
 
-  let trimPulsePos = -1;
+  let trimPulseActive = 0;
   if (!reduced && !lowStats) {
     const banterSync =
       runtimePets.length > 1 &&
       state !== 'sleep' &&
       isPetNearCompanion(pet, CONFIG.banterRadiusPx);
     if (state === 'petted' || state === 'chat' || state === 'eating' || banterSync) {
-      trimPulsePos = (nowMs * 0.0014) % 1;
+      trimPulseActive = 1;
     }
   }
 
   const traitHueOffset = (pet.currentEyeHue - 180) * 0.6;
+  const bobCfg = CONFIG.bob[state] || CONFIG.bob.idle;
+  const nearCompanion = state === 'idle' && isPetNearCompanion(pet, CONFIG.banterRadiusPx);
+  const bobFreqMult =
+    state === 'idle' || state === 'sleep'
+      ? (currentTimeInfo.bobFreqMult || 1) * (nearCompanion ? 0.75 : 1)
+      : 1;
 
+  syncTargetsScratch.bobAmp = reduced ? 0 : bobCfg.amp;
+  syncTargetsScratch.bobFreq = bobCfg.freq * 1000 * bobFreqMult;
   syncTargetsScratch.bodyScaleX = preset.bodyScaleX + squashAmount * 0.1;
   syncTargetsScratch.bodyScaleY = preset.bodyScaleY - squashAmount * 0.12;
   syncTargetsScratch.tilt = reduced ? 0 : tilt;
+  syncTargetsScratch.facing = pet.facing;
   syncTargetsScratch.eyeOpen = eyeOpen;
+  syncTargetsScratch.eyeShape = eyeShape;
+  syncTargetsScratch.happySquint = state === 'petted' && eyeShape !== 'heart' ? 1 : 0;
   syncTargetsScratch.eyeLookX = eyeLookX;
   syncTargetsScratch.eyeLookY = eyeLookY;
+  syncTargetsScratch.eyeHue = traitHueOffset;
+  syncTargetsScratch.eyeBrightness = eyeBrightness;
   syncTargetsScratch.mouthOpen = mouthOpen;
   syncTargetsScratch.earPerk = Math.max(-1, Math.min(1, earPerk));
+  syncTargetsScratch.tailWag = reduced ? 0 : preset.tailWag;
   syncTargetsScratch.circuitGlow =
     reduced || lowStats ? circuitGlow : circuitGlow * (0.94 + 0.06 * Math.sin(nowMs * 0.003));
+  syncTargetsScratch.trimPulseActive = trimPulseActive;
+  syncTargetsScratch.trimFlash = trimFlash;
+  syncTargetsScratch.footStride = state === 'walk' && !reduced ? 1 : 0;
+  syncTargetsScratch.walkSpeed = pet.currentWalkSpeedPx || CONFIG.walkSpeed;
   syncTargetsScratch.squash = reduced ? 0 : preset.squash;
   syncTargetsScratch.blush = preset.blush;
-  syncTargetsScratch.trimFlash = trimFlash;
+  syncTargetsScratch.reducedMotion = reduced;
 
-  pet.model.lerpTowards(syncTargetsScratch, dtMs, 14);
-
-  p.bobPhase = pet.bobPhaseMs;
-  p.bobAmp = reduced ? 0 : (CONFIG.bob[state] || CONFIG.bob.idle).amp;
-  p.facing = pet.facing;
-  p.eyeShape = eyeShape;
-  p.spinnerPhase = nowMs * 0.009;
-  p.happySquint = state === 'petted' && eyeShape !== 'heart' ? 1 : 0;
-  p.eyeHue = traitHueOffset;
-  p.eyeBrightness = eyeBrightness;
-  p.tailPhase = pet.tailPhase || 0;
-  p.tailWag = reduced ? 0 : preset.tailWag;
-  p.footPhase = state === 'walk' && !reduced ? pet.footPhase || 0 : 0;
-  p.trimPulsePos = trimPulsePos;
+  pet.model.setTargets(syncTargetsScratch);
+  pet.model.update(dtMs / 1000);
 }
 
-function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true, nowMs = performance.now(), wallNowMs = Date.now(), dtMs = 16 } = {}) {
+function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true, nowMs = performance.now(), wallNowMs = Date.now(), dtMs = 16, skipModelUpdate = false } = {}) {
   const dynColors = getDynamicColors(pet);
   const shakeOffsetX = pet.refuseHeadShakeMs > 0 ? Math.sin(pet.refuseHeadShakeMs * 0.045) * 4 : 0;
   const cx = x + width / 2 + shakeOffsetX;
@@ -2994,8 +3067,10 @@ function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays
   if (pet.model) {
     const m = pet.model.measure();
     const scale = height / m.height;
-    syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs);
-    pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.facing });
+    if (!skipModelUpdate) {
+      syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs);
+    }
+    pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.model.params.facing });
 
     if (drawWorldOverlays) {
       drawSleepParticles(pet, context, dynColors.sleepZ);
@@ -3130,7 +3205,7 @@ function updateHungerThought(pet, dtMs) {
 
 function spawnZParticle(pet) {
   pet.zParticles.push({
-    x: pet.x + pet.width / 2 + pet.facing * 12,
+    x: pet.x + pet.width / 2 + pet.facing * Math.round(pet.width * 0.18),
     y: pet.y + pet.currentBobOffset + 6,
     vx: pet.facing * 8 + randomBetween(-4, 4),
     vy: -18,
@@ -3251,10 +3326,16 @@ function updatePetVisualDynamics(pet, dtMs) {
   if (pet.current !== 'sleep' && pet.current !== 'petted') {
     if (pet.isBlinking) {
       pet.blinkProgressMs += dtMs;
-      if (pet.blinkProgressMs >= 130) {
+      if (pet.blinkProgressMs >= 120) {
         pet.isBlinking = false;
         pet.blinkProgressMs = 0;
-        pet.blinkTimerMs = 2800 + Math.random() * 2800;
+        if (pet.doubleBlinkPending) {
+          pet.doubleBlinkPending = false;
+          pet.blinkTimerMs = 140;
+        } else {
+          pet.doubleBlinkPending = Math.random() < 0.22;
+          pet.blinkTimerMs = pet.doubleBlinkPending ? 140 : 3000 + Math.random() * 4000;
+        }
       }
     } else {
       pet.blinkTimerMs -= dtMs;
@@ -3265,6 +3346,11 @@ function updatePetVisualDynamics(pet, dtMs) {
     }
   } else {
     pet.isBlinking = false;
+    pet.doubleBlinkPending = false;
+  }
+
+  if (pet.current !== 'carried') {
+    pet.dragVelX = (pet.dragVelX || 0) * Math.exp(-12 * (dtMs / 1000));
   }
 
   if (pet.current === 'idle' && !petSettings.reducedMotion) {
@@ -3378,7 +3464,7 @@ function updatePetSeparation(dtMs) {
   const dx = bx - ax;
   const dy = by - ay;
   const dist = Math.hypot(dx, dy);
-  const minSep = 60;
+  const minSep = Math.round(PET_DEFAULT_SIZE * 0.85);
   if (dist >= minSep) return;
 
   const overlap = minSep - dist;
@@ -3408,6 +3494,7 @@ const ANIMATED_STATES = new Set(['walk', 'react', 'petted', 'eating', 'chat', 'c
 let rafId = null;
 let lastRenderAt = 0;
 let pendingPointerEvent = null;
+let uiTransitionUntil = 0;
 
 const staticLayerCanvas =
   typeof OffscreenCanvas !== 'undefined'
@@ -3430,15 +3517,36 @@ function isRenderPaused() {
   return document.hidden || isWindowHidden;
 }
 
-function isAnyPetAnimating() {
-  if (snackState !== null || activeDrag !== null || gestureSession !== null) return true;
+function getFpsPromotionReason(nowMs = performance.now()) {
+  if (activeDrag !== null) return 'drag';
+  if (snackState !== null) return 'snack';
+  if (gestureSession !== null) return 'gesture';
+  if (nowMs < uiTransitionUntil) return 'ui';
+  for (let i = 0; i < runtimePets.length; i += 1) {
+    const p = runtimePets[i];
+    if (ANIMATED_STATES.has(p.current)) return p.current;
+    if (p.hover) return 'hover';
+    if (p.isBlinking) return 'blink';
+    if (p.model?.isTransitioning?.()) return 'transition';
+    if (p.zParticles.length > 0 || p.squashT > 0 || p.refuseHeadShakeMs > 0) return 'particles';
+  }
+  return 'idle 30fps';
+}
+
+function isAnyPetAnimating(nowMs = performance.now()) {
+  if (snackState !== null || activeDrag !== null || gestureSession !== null || nowMs < uiTransitionUntil) {
+    return true;
+  }
   for (let i = 0; i < runtimePets.length; i += 1) {
     const p = runtimePets[i];
     if (
       ANIMATED_STATES.has(p.current) ||
+      p.hover ||
+      p.isBlinking ||
+      p.model?.isTransitioning?.() ||
       p.zParticles.length > 0 ||
-      p.squashTimerMs > 0 ||
-      p.shakeTimerMs > 0
+      p.squashT > 0 ||
+      p.refuseHeadShakeMs > 0
     ) {
       return true;
     }
@@ -3530,8 +3638,8 @@ function animate(nowMs) {
 
   flushPendingPointerEvent();
 
-  const targetIntervalMs = activeDrag !== null ? 0 : isAnyPetAnimating() ? 1000 / 60 : 1000 / 30;
-  if (targetIntervalMs > 0 && lastRenderAt > 0 && nowMs - lastRenderAt < targetIntervalMs - 1.5) {
+  const targetIntervalMs = activeDrag !== null ? 0 : isAnyPetAnimating(nowMs) ? 1000 / 60 : 1000 / 30;
+  if (targetIntervalMs > 0 && lastRenderAt > 0 && nowMs - lastRenderAt < targetIntervalMs - 4.5) {
     rafId = requestAnimationFrame(animate);
     return;
   }
@@ -3554,16 +3662,22 @@ function animate(nowMs) {
   }
   updateGlobalVisualDynamics(dtMs);
 
-  for (const pet of runtimePets) {
-    const bobCfg = CONFIG.bob[pet.current] || CONFIG.bob.idle;
-    const nearCompanion =
-      pet.current === 'idle' && isPetNearCompanion(pet, CONFIG.banterRadiusPx);
-    const bobFreqMult =
-      pet.current === 'idle' || pet.current === 'sleep'
-        ? (currentTimeInfo.bobFreqMult || 1) * (nearCompanion ? 0.75 : 1)
-        : 1;
-    pet.bobPhaseMs += dtMs * bobCfg.freq * bobFreqMult;
-    pet.currentBobOffset = Math.sin(pet.bobPhaseMs) * bobCfg.amp;
+  for (let i = 0; i < runtimePets.length; i += 1) {
+    const pet = runtimePets[i];
+    if (pet.model) {
+      syncPetModelParams(pet, pet.current, nowMs, wallNowMs, dtMs);
+      pet.currentBobOffset = -Math.sin(pet.model.params.bobPhase) * pet.model.params.bobAmp;
+    } else {
+      const bobCfg = CONFIG.bob[pet.current] || CONFIG.bob.idle;
+      const nearCompanion =
+        pet.current === 'idle' && isPetNearCompanion(pet, CONFIG.banterRadiusPx);
+      const bobFreqMult =
+        pet.current === 'idle' || pet.current === 'sleep'
+          ? (currentTimeInfo.bobFreqMult || 1) * (nearCompanion ? 0.75 : 1)
+          : 1;
+      pet.bobPhaseMs += dtMs * bobCfg.freq * bobFreqMult;
+      pet.currentBobOffset = Math.sin(pet.bobPhaseMs) * bobCfg.amp;
+    }
   }
 
   // Keep hover hit-testing accurate when not dragging (even under a stationary cursor)
@@ -3580,10 +3694,12 @@ function animate(nowMs) {
   }
   for (let i = 0; i < runtimePets.length; i += 1) {
     const pet = runtimePets[i];
-    drawRobot(pet, pet.current, ctx, pet.x, pet.y + pet.currentBobOffset, pet.width, pet.height, {
+    const drawY = pet.model ? pet.y : pet.y + pet.currentBobOffset;
+    drawRobot(pet, pet.current, ctx, pet.x, drawY, pet.width, pet.height, {
       nowMs,
       wallNowMs,
       dtMs,
+      skipModelUpdate: Boolean(pet.model),
     });
     diagDrawCallCount += 1;
   }
@@ -3798,9 +3914,11 @@ function drawGameCanvas() {
   // Mini corner robot watching
   const gamePet = getPetRuntimeById(miniGame.targetPetId) || getActiveChatPet();
   if (gamePet) {
+    const targetH = 54;
+    const previewScale = targetH / gamePet.height;
     gameCtx.save();
-    gameCtx.translate(16, h - 54);
-    gameCtx.scale(0.65, 0.65);
+    gameCtx.translate(16, h - targetH - 6);
+    gameCtx.scale(previewScale, previewScale);
     drawRobot(gamePet, 'look', gameCtx, 0, 0, gamePet.width, gamePet.height, {
       drawWorldOverlays: false,
     });
@@ -3938,13 +4056,13 @@ async function openMiniGame(targetPet = getActiveChatPet()) {
   gameStartBtn.textContent = 'Start';
   gameOverlay.classList.remove('hidden');
 
+  uiTransitionUntil = performance.now() + 260;
   window.petAPI.setMouseCapture(true);
-  await window.petAPI.setChatMode(true);
-  if (!miniGame.open) return;
-
+  const chatModePromise = window.petAPI.setChatMode(true);
   positionGameModal();
   gameModal.classList.add('open');
   drawGameCanvas();
+  await chatModePromise;
 }
 
 async function closeMiniGame() {
@@ -3961,14 +4079,15 @@ async function closeMiniGame() {
   miniGame.ended = false;
   miniGame.pendingQuip = null;
   miniGame.targetPetId = null;
+  uiTransitionUntil = performance.now() + 200;
   gameModal.classList.remove('open');
 
-  await window.petAPI.setChatMode(false);
   if (pet) {
     recordInteraction(pet);
     setState(pet, 'idle');
   }
   updateMouseCapture();
+  await window.petAPI.setChatMode(false);
 
   if (quip && pet) {
     showTransientThought(quip, 'minigame', pet);
@@ -4066,6 +4185,10 @@ const GestureRecognizer = {
             petRect: { x: pet.x, y: pet.y, width: pet.width, height: pet.height },
           });
         }
+      }
+      if (gs.dragStarted) {
+        const instVx = Math.max(-900, Math.min(900, dx * 45));
+        pet.dragVelX = (pet.dragVelX || 0) * 0.65 + instVx * 0.35;
       }
       if (gs.localDrag) {
         pet.x = gs.startPetX + (screenX - gs.startScreenX);
@@ -4587,6 +4710,7 @@ window.petAPI.onState(({ state, elapsedMs, isReset, visibleBounds: nextBounds, t
   }
   if (state.settings) {
     petSettings = { ...petSettings, ...state.settings };
+    document.body.classList.toggle('reduced-motion', Boolean(petSettings.reducedMotion));
     window.AudioManager?.setMuted(Boolean(petSettings.muted));
     if (typeof petSettings.volume === 'number') {
       window.AudioManager?.setVolume?.(petSettings.volume);
@@ -4632,19 +4756,22 @@ async function openAdoptModal() {
 
   adoptModalState.open = true;
   adoptNameInput.value = 'Rivet';
+  uiTransitionUntil = performance.now() + 260;
   adoptModal.classList.add('open');
   window.petAPI.setMouseCapture(true);
   await window.petAPI.setChatMode(true);
-  adoptNameInput.focus();
+  if (!adoptModalState.open) return;
+  adoptNameInput.focus({ preventScroll: true });
   adoptNameInput.select();
 }
 
 async function closeAdoptModal() {
   if (!adoptModalState.open) return;
   adoptModalState.open = false;
+  uiTransitionUntil = performance.now() + 200;
   adoptModal.classList.remove('open');
-  await window.petAPI.setChatMode(false);
   updateMouseCapture();
+  await window.petAPI.setChatMode(false);
 }
 
 for (const evtName of ['mousedown', 'mouseup', 'click']) {
@@ -4717,6 +4844,7 @@ window.petAPI.onSpawnSnack(() => {
 window.petAPI.onSettings((settings) => {
   if (settings) {
     petSettings = { ...petSettings, ...settings };
+    document.body.classList.toggle('reduced-motion', Boolean(petSettings.reducedMotion));
     window.AudioManager?.setMuted(Boolean(petSettings.muted));
     if (typeof petSettings.volume === 'number') {
       window.AudioManager?.setVolume?.(petSettings.volume);
@@ -4763,10 +4891,10 @@ window.petAPI.onTerritoryBounds((bounds) => {
     positionChatBubble();
   }
   if (activeProactiveBubble) {
-    positionProactiveBubble();
+    positionProactiveBubble({ force: true });
   }
   if (activeBanterBubble) {
-    positionBanterBubble();
+    positionBanterBubble({ force: true });
   }
   if (miniGame.open) {
     positionGameModal();
@@ -4897,10 +5025,13 @@ const activityTail = document.getElementById('activity-tail');
 let activeActivityBubble = null;
 let activityHover = false;
 
-function positionActivityBubble() {
+function positionActivityBubble({ force = false } = {}) {
   if (!activeActivityBubble || !activityBubble) return;
   const targetPet = getPetRuntimeById(activeActivityBubble.petId) || getActiveChatPet();
   if (!targetPet) return;
+  const anchorKey = `${Math.round(targetPet.x)}|${Math.round(targetPet.y)}|${targetPet.facing}|${cachedViewportW}|${cachedViewportH}`;
+  if (!force && activityBubble._lastAnchorKey === anchorKey) return;
+  activityBubble._lastAnchorKey = anchorKey;
   const bubbleW = activityBubble.offsetWidth || 180;
   const bubbleH = activityBubble.offsetHeight || 48;
   const headAnchor = getPetWorldAnchor(targetPet, 'anchorHead');
@@ -4911,12 +5042,14 @@ function positionActivityBubble() {
   const top = placeBelow
     ? Math.min(cachedViewportH - bubbleH - 8, groundAnchor.y + 10)
     : Math.max(8, headAnchor.y - bubbleH - 10);
+  activityBubble.classList.toggle('below', placeBelow);
   activityBubble.style.left = `${Math.round(left)}px`;
   activityBubble.style.top = `${Math.round(top)}px`;
+  const tailOffset = Math.round(Math.max(10, Math.min(bubbleW - 18, petCenterX - left - 5)));
+  activityBubble.style.setProperty('--tail-x', `${tailOffset + 5}px`);
   if (activityTail) {
     activityTail.classList.toggle('below', placeBelow);
-    const tailOffset = Math.max(10, Math.min(bubbleW - 18, petCenterX - left - 5));
-    activityTail.style.left = `${Math.round(tailOffset)}px`;
+    activityTail.style.left = `${tailOffset}px`;
   }
 }
 
@@ -4961,7 +5094,7 @@ function showActivityCommentBubble(payload) {
   }
   activityBubble.classList.add('open');
   activityBubble.classList.remove('visible');
-  positionActivityBubble();
+  positionActivityBubble({ force: true });
   void activityBubble.offsetWidth;
   activityBubble.classList.add('visible');
   window.AudioManager?.play('comment');
@@ -4973,7 +5106,7 @@ function showActivityCommentBubble(payload) {
 activityWhyBtn?.addEventListener('click', (e) => {
   e.stopPropagation();
   activityWhyTextEl?.classList.toggle('open');
-  positionActivityBubble();
+  positionActivityBubble({ force: true });
 });
 
 activityCloseBtn?.addEventListener('click', (e) => {

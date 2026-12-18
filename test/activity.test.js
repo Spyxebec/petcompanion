@@ -316,12 +316,15 @@ test('redactSecretsDeep redacts API keys and tokens in exported state', () => {
 
 const { createCyberCatModel } = require('../models/cyberCat');
 
-test('CyberCatModel measure() exposes anchors, lerpTowards is dt-based, and draw() runs cleanly', () => {
+test('CyberCatModel measure() exposes anchors, setTargets/update() are continuous, and draw() runs cleanly', () => {
   const m1 = createCyberCatModel();
   const m2 = createCyberCatModel();
-  // Independent per-instance params
-  m1.setParams({ earPerk: 0.9 });
-  assert.notEqual(m1.params.earPerk, m2.params.earPerk);
+  // Independent per-instance params & targets
+  m1.setTargets({ earPerk: 0.9, facing: -1 });
+  assert.notEqual(m1.targets.earPerk, m2.targets.earPerk);
+  // setTargets never jumps current params immediately
+  assert.equal(m1.params.earPerk, 0);
+  assert.equal(m1.params.facing, 1);
 
   const metrics = m1.measure();
   assert.equal(metrics.width, 180);
@@ -331,9 +334,16 @@ test('CyberCatModel measure() exposes anchors, lerpTowards is dt-based, and draw
   assert.ok(metrics.anchorMouth && typeof metrics.anchorMouth.y === 'number');
   assert.ok(metrics.anchorGround && metrics.anchorGround.y === 0);
 
-  // dt-based lerp advances smoothly
-  m2.lerpTowards({ earPerk: 1 }, 16, 12);
-  assert.ok(m2.params.earPerk > 0 && m2.params.earPerk < 1);
+  // dtSeconds-based update advances smoothly without snapping
+  m1.update(0.016);
+  assert.ok(m1.params.earPerk > 0 && m1.params.earPerk < 0.9);
+  assert.ok(m1.params.facing < 1 && m1.params.facing > -1);
+  assert.ok(m1.params.bobPhase > 0);
+
+  // reducedMotion zeroes motion cleanly on update
+  m1.setTargets({ reducedMotion: true });
+  for (let i = 0; i < 40; i += 1) m1.update(0.033);
+  assert.ok(m1.params.bobAmp < 0.05);
 
   const noop = () => {};
   const mockCtx = {
@@ -359,7 +369,7 @@ test('CyberCatModel measure() exposes anchors, lerpTowards is dt-based, and draw
   };
 
   for (const eyeShape of ['normal', 'closed', 'squint', 'heart', 'wide', 'spinner']) {
-    m1.setParams({ eyeShape, trimPulsePos: 0.5, trimFlash: 0.8 });
+    m1.setParams({ eyeShape, trimPulsePos: 0.5, trimPulseAlpha: 1, trimFlash: 0.8 });
     m1.draw(mockCtx, { x: 100, y: 240, scale: 0.32, facing: -1 });
   }
 });

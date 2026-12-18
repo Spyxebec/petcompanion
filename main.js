@@ -149,7 +149,7 @@ if (!gotSingleInstanceLock) {
 
 const STATE_VERSION = 9;
 const WINDOW_SIZE = 520;
-const PET_SIZE = 64;
+const PET_SIZE = 88;
 const SAVE_DEBOUNCE_MS = 5000;
 const MAX_RECENT_MESSAGES = 20;
 const MAX_MESSAGE_AGE_MS = 7 * 24 * 60 * 60 * 1000;
@@ -3434,6 +3434,9 @@ function loadTrayIcon() {
 
 function showWindowFromTray({ focus = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (focus && !mainWindow.isFocusable()) {
+    mainWindow.setFocusable(true);
+  }
   if (!mainWindow.isVisible()) {
     if (focus) {
       mainWindow.show();
@@ -3441,7 +3444,7 @@ function showWindowFromTray({ focus = false } = {}) {
       mainWindow.showInactive();
     }
     mainWindow.webContents.send('pet:visibility', true);
-  } else if (focus) {
+  } else if (focus && !mainWindow.isFocused()) {
     mainWindow.focus();
   }
 }
@@ -4023,11 +4026,19 @@ function registerIpcHandlers() {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
 
     if (open) {
-      mainWindow.setFocusable(true);
-      mainWindow.focus();
+      if (!mainWindow.isFocusable()) {
+        mainWindow.setFocusable(true);
+      }
+      if (!mainWindow.isFocused()) {
+        mainWindow.focus();
+      }
     } else {
-      mainWindow.blur();
-      mainWindow.setFocusable(false);
+      if (mainWindow.isFocused()) {
+        mainWindow.blur();
+      }
+      if (mainWindow.isFocusable()) {
+        mainWindow.setFocusable(false);
+      }
     }
 
     return mainWindow.getBounds();
