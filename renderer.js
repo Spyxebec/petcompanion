@@ -2831,8 +2831,8 @@ function drawHungerThoughtBubble(pet, context) {
 
   context.save();
   // Little thought dots leading to bubble
-  context.fillStyle = '#0f172a';
-  context.strokeStyle = '#2aa';
+  context.fillStyle = '#281e1b';
+  context.strokeStyle = '#d9a16c';
   context.lineWidth = 1.5;
   context.beginPath();
   context.arc(bx - 6, by + 13, 2, 0, Math.PI * 2);
@@ -2840,12 +2840,12 @@ function drawHungerThoughtBubble(pet, context) {
   context.stroke();
 
   // Bubble box
-  drawRoundedRect(context, bx - 4, by - 10, 34, 18, 4);
+  drawRoundedRect(context, bx - 4, by - 10, 34, 18, 6);
   context.fill();
   context.stroke();
 
   // "..." + tiny pixel snack/apple icon
-  context.fillStyle = '#94a3b8';
+  context.fillStyle = '#e8d5c4';
   context.fillRect(bx, by - 1, 2, 2);
   context.fillRect(bx + 4, by - 1, 2, 2);
   context.fillRect(bx + 8, by - 1, 2, 2);
@@ -3895,8 +3895,8 @@ function drawGameCanvas() {
   const h = gameCanvas.height;
   gameCtx.clearRect(0, 0, w, h);
 
-  // Subtle retro grid
-  gameCtx.strokeStyle = 'rgba(51, 65, 85, 0.25)';
+  // Subtle cozy grid
+  gameCtx.strokeStyle = 'rgba(217, 161, 108, 0.14)';
   gameCtx.lineWidth = 1;
   for (let gx = 0; gx < w; gx += 32) {
     gameCtx.beginPath();
@@ -3935,7 +3935,7 @@ function drawGameCanvas() {
     gameCtx.fill();
 
     gameCtx.globalAlpha = 1;
-    gameCtx.fillStyle = '#6ff';
+    gameCtx.fillStyle = '#ffd466';
     gameCtx.beginPath();
     gameCtx.arc(miniGame.sparkX, miniGame.sparkY, 7, 0, Math.PI * 2);
     gameCtx.fill();
