@@ -144,6 +144,11 @@ function createRuntimePet(saved = {}, index = 0) {
     blinkTimerMs: 2500 + Math.random() * 2500,
     blinkProgressMs: 0,
     isBlinking: false,
+    earTwitchTimerMs: 4000 + Math.random() * 4000,
+    earTwitchUntil: 0,
+    gameFlashUntil: 0,
+    gameFlickerUntil: 0,
+    llmWaiting: false,
     model: window.CyberCatModel?.createCyberCatModel?.() || null,
     stats: {
       energy: 80,
@@ -199,6 +204,7 @@ let petSettings = {
   muted: false,
   proactiveEnabled: true,
   awarenessEnabled: true,
+  reducedMotion: false,
 };
 
 let currentEyeBrightness = 1;
@@ -239,6 +245,27 @@ let diagLastReportAt = performance.now();
 let diagLastFps = 0;
 let diagLastFrameMs = 0;
 let diagLastDrawCallsPerSec = 0;
+let lastBenchMsPerPet = null;
+
+function runCyberCatBenchmark() {
+  const pet = getActiveChatPet();
+  if (!pet?.model) return null;
+  const benchCanvas =
+    typeof OffscreenCanvas !== 'undefined'
+      ? new OffscreenCanvas(200, 260)
+      : document.createElement('canvas');
+  benchCanvas.width = 200;
+  benchCanvas.height = 260;
+  const bctx = benchCanvas.getContext('2d');
+  if (!bctx) return null;
+  const t0 = performance.now();
+  for (let i = 0; i < 1000; i += 1) {
+    pet.model.draw(bctx, { x: 100, y: 245, scale: 0.32, facing: 1 });
+  }
+  const elapsed = performance.now() - t0;
+  lastBenchMsPerPet = Math.round((elapsed / 1000) * 1000) / 1000;
+  return lastBenchMsPerPet;
+}
 
 async function refreshDebugOverlay() {
   if (!debugOverlayOpen || !debugOverlay) return;
@@ -254,7 +281,8 @@ async function refreshDebugOverlay() {
     : 'none';
   debugOverlay.textContent =
     `FPS: ${diagLastFps} | Frame: ${diagLastFrameMs}ms | DPR: ${snap.dpr}\n` +
-    `Draw/s: ${diagLastDrawCallsPerSec} | CPU: ${snap.lastTreeCpuPercent ?? '--'}% | RAM: ${snap.lastWorkingSetMb ?? '--'}MB\n` +
+    `Draw/s: ${diagLastDrawCallsPerSec} | Bench: ${lastBenchMsPerPet ?? '--'}ms/pet\n` +
+    `CPU: ${snap.lastTreeCpuPercent ?? '--'}% | RAM: ${snap.lastWorkingSetMb ?? '--'}MB\n` +
     `Pets: ${petStr}\n` +
     `LLM Q: ${snap.llmQueueDepth} | Probes/m: ${snap.probeCountPerMin} | Ollama: ${snap.ollamaRssMb ?? '--'}MB\n` +
     `Proactive: ${snap.lastProactiveDecision}\n` +
@@ -267,6 +295,7 @@ function toggleDebugOverlay() {
   if (!debugOverlay) return;
   debugOverlay.classList.toggle('open', debugOverlayOpen);
   if (debugOverlayOpen) {
+    runCyberCatBenchmark();
     refreshDebugOverlay();
   }
 }
@@ -742,8 +771,9 @@ const states = {
       } else if (pet.eatAnim.phase === 'tween') {
         const t = Math.min(1, pet.eatAnim.elapsedMs / 300);
         if (snackState) {
-          const targetX = pet.x + pet.width / 2 - CONFIG.snackSize / 2;
-          const targetY = pet.y + 42 - CONFIG.snackSize / 2;
+          const mouthPt = getPetWorldAnchor(pet, 'anchorMouth');
+          const targetX = mouthPt.x - CONFIG.snackSize / 2;
+          const targetY = mouthPt.y - CONFIG.snackSize / 2;
           snackState.x = snackState.eatStartX + (targetX - snackState.eatStartX) * t;
           snackState.y = snackState.eatStartY + (targetY - snackState.eatStartY) * t;
         }
@@ -1130,6 +1160,24 @@ function setHoverState(hoveredPetId) {
   }
 }
 
+function getPetWorldAnchor(pet, anchorKey) {
+  if (!pet) return { x: 0, y: 0 };
+  const groundX = pet.x + pet.width / 2;
+  const groundY = pet.y + pet.height;
+  const m = pet.model?.measure?.();
+  const pt = m?.[anchorKey];
+  if (m && pt) {
+    const scale = pet.height / m.height;
+    return {
+      x: groundX + pt.x * pet.facing * scale,
+      y: groundY + pt.y * scale,
+    };
+  }
+  if (anchorKey === 'anchorHead') return { x: groundX, y: pet.y };
+  if (anchorKey === 'anchorMouth') return { x: groundX, y: pet.y + pet.height * 0.52 };
+  return { x: groundX, y: groundY };
+}
+
 function positionBubbleElement(
   bubbleEl,
   tailEl,
@@ -1140,8 +1188,8 @@ function positionBubbleElement(
   if (!anchorPet) return;
   const visLeft = visibleBounds ? visibleBounds.left : 0;
   const visTop = visibleBounds ? visibleBounds.top : 0;
-  const visRight = visibleBounds ? visibleBounds.right : window.innerWidth;
-  const visBottom = visibleBounds ? visibleBounds.bottom : window.innerHeight;
+  const visRight = visibleBounds ? visibleBounds.right : cachedViewportW;
+  const visBottom = visibleBounds ? visibleBounds.bottom : cachedViewportH;
   const margin = 8;
 
   const maxAvailWidth = Math.max(160, visRight - visLeft - margin * 2);
@@ -1152,7 +1200,9 @@ function positionBubbleElement(
 
   const bubbleWidth = bubbleEl.offsetWidth || fallbackWidth;
   const bubbleHeight = bubbleEl.offsetHeight || fallbackHeight;
-  const petCenterX = anchorPet.x + anchorPet.width / 2;
+  const headAnchor = getPetWorldAnchor(anchorPet, 'anchorHead');
+  const groundAnchor = getPetWorldAnchor(anchorPet, 'anchorGround');
+  const petCenterX = headAnchor.x;
 
   const minLeft = visLeft + margin;
   const maxLeft = Math.max(minLeft, visRight - bubbleWidth - margin);
@@ -1162,9 +1212,9 @@ function positionBubbleElement(
   );
 
   // Place below the pet if it is in the top half of the window, otherwise above
-  const preferBelow = anchorPet.y + anchorPet.height / 2 < window.innerHeight / 2;
-  const belowTop = anchorPet.y + anchorPet.height + gap;
-  const aboveTop = anchorPet.y - bubbleHeight - gap;
+  const preferBelow = anchorPet.y + anchorPet.height / 2 < cachedViewportH / 2;
+  const belowTop = groundAnchor.y + gap;
+  const aboveTop = headAnchor.y - bubbleHeight - gap;
   const fitsBelow = belowTop + bubbleHeight <= visBottom - margin;
   const fitsAbove = aboveTop >= visTop + margin;
 
@@ -1964,10 +2014,15 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
     pet.wokeFromSleep = false;
   }
 
+  if (pet) {
+    pet.llmWaiting = true;
+  }
+
   await getReply(userText, context, {
     signal: controller.signal,
     onToken(chunk) {
       if (token !== replyGeneration || !chatOpen) return;
+      if (pet) pet.llmWaiting = false;
       const isFirstToken = !petMsgEl;
       ensurePetBubbleStarted();
       if (isFirstToken) {
@@ -1979,6 +2034,7 @@ async function runStreamingPetReply({ pet = getActiveChatPet(), userText, contex
       }
     },
     onDone({ aborted }) {
+      if (pet) pet.llmWaiting = false;
       if (token !== replyGeneration || !chatOpen) return;
       chatTypingEl.classList.remove('active');
       streamEnded = true;
@@ -2784,41 +2840,85 @@ const STATE_MODEL_PARAMS = {
   eating:  { eyeOpen: 0.95, happySquint: 0, earPerk: 0.75, tailWag: 1.1,  circuitGlow: 1.35, squash: 0.15, blush: 0.45, tilt: 0,     bodyScaleX: 1,    bodyScaleY: 1,    eyeLookX: 0.35, mouthOpen: 0.65 },
 };
 
-function syncPetModelParams(pet, state, nowMs, wallNowMs) {
+const syncTargetsScratch = {
+  bodyScaleX: 1,
+  bodyScaleY: 1,
+  tilt: 0,
+  eyeOpen: 1,
+  eyeLookX: 0,
+  eyeLookY: 0,
+  mouthOpen: 0,
+  earPerk: 0,
+  circuitGlow: 1,
+  squash: 0,
+  blush: 0,
+  trimFlash: 0,
+};
+
+function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
   if (!pet.model) return;
   const preset = STATE_MODEL_PARAMS[state] || STATE_MODEL_PARAMS.idle;
   const p = pet.model.params;
+  const reduced = Boolean(petSettings.reducedMotion);
 
   const isHoverHighlighted = pet.hover && state !== 'sleep' && state !== 'carried';
   const groggy = wallNowMs < meetingGroggyUntil;
-  const squashAmount = pet.squashT > 0 ? Math.sin(pet.squashT * Math.PI) : 0;
+  const squashAmount = !reduced && pet.squashT > 0 ? Math.sin(pet.squashT * Math.PI) : 0;
 
   let eyeOpen = preset.eyeOpen;
-  if (groggy && state !== 'sleep') {
+  let eyeShape =
+    state === 'sleep'
+      ? 'closed'
+      : state === 'react'
+        ? 'wide'
+        : state === 'petted'
+          ? pet.traits.clingy > 50
+            ? 'heart'
+            : 'squint'
+          : 'normal';
+
+  if (state === 'chat' && pet.llmWaiting) {
+    eyeShape = 'spinner';
+  } else if (groggy && state !== 'sleep') {
     eyeOpen = 0.4;
-  } else if (pet.isBlinking && state !== 'sleep' && state !== 'petted') {
+  } else if (!reduced && pet.isBlinking && state !== 'sleep' && state !== 'petted') {
     const t = pet.blinkProgressMs / 130;
     eyeOpen = Math.max(0.08, Math.abs(Math.cos(t * Math.PI)) * preset.eyeOpen);
   }
 
   let earPerk = preset.earPerk;
+  if (!reduced && state === 'idle' && wallNowMs < pet.earTwitchUntil) {
+    earPerk += 0.35;
+  }
+
+  const lowStats = pet.stats.energy < 25 || pet.stats.mood < 30;
   let circuitGlow = preset.circuitGlow + (isHoverHighlighted ? 0.2 : 0);
   let eyeBrightness = currentEyeBrightness * currentFullscreenDim;
 
-  if (pet.stats.energy < 25 || pet.stats.mood < 30) {
+  if (lowStats) {
     earPerk -= 0.45;
     circuitGlow *= 0.65;
     eyeBrightness *= 0.75;
   }
 
+  let trimFlash = 0;
+  if (wallNowMs < pet.gameFlashUntil) {
+    trimFlash = 1;
+    eyeBrightness = Math.min(1.25, eyeBrightness * 1.25);
+  } else if (wallNowMs < pet.gameFlickerUntil) {
+    const flicker = Math.sin(nowMs * 0.05) > 0 ? 0.4 : 1.0;
+    circuitGlow *= flicker;
+    eyeBrightness *= flicker;
+  }
+
   let mouthOpen = preset.mouthOpen;
   if (state === 'chat') {
-    const isStreaming = typeof activeStreamRequestId === 'string' && activeStreamRequestId.length > 0;
-    mouthOpen = isStreaming ? 0.15 + 0.65 * Math.abs(Math.sin(nowMs * 0.018)) : 0.1;
+    const isSpeaking = typewriterTimerId !== null;
+    mouthOpen = isSpeaking ? 0.15 + 0.65 * Math.abs(Math.sin(nowMs * 0.018)) : 0.1;
   } else if (state === 'eating') {
     if (pet.eatAnim.phase === 'chew') {
       mouthOpen = 0.15 + 0.75 * Math.abs(Math.sin(pet.eatAnim.elapsedMs * 0.025));
-    } else if (pet.eatAnim.phase === 'pull') {
+    } else if (pet.eatAnim.phase === 'tween') {
       mouthOpen = 0.85;
     }
   }
@@ -2842,31 +2942,50 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs) {
     tilt = 0.06;
   }
 
+  let trimPulsePos = -1;
+  if (!reduced && !lowStats) {
+    const banterSync =
+      runtimePets.length > 1 &&
+      state !== 'sleep' &&
+      isPetNearCompanion(pet, CONFIG.banterRadiusPx);
+    if (state === 'petted' || state === 'chat' || state === 'eating' || banterSync) {
+      trimPulsePos = (nowMs * 0.0014) % 1;
+    }
+  }
+
   const traitHueOffset = (pet.currentEyeHue - 180) * 0.6;
 
+  syncTargetsScratch.bodyScaleX = preset.bodyScaleX + squashAmount * 0.1;
+  syncTargetsScratch.bodyScaleY = preset.bodyScaleY - squashAmount * 0.12;
+  syncTargetsScratch.tilt = reduced ? 0 : tilt;
+  syncTargetsScratch.eyeOpen = eyeOpen;
+  syncTargetsScratch.eyeLookX = eyeLookX;
+  syncTargetsScratch.eyeLookY = eyeLookY;
+  syncTargetsScratch.mouthOpen = mouthOpen;
+  syncTargetsScratch.earPerk = Math.max(-1, Math.min(1, earPerk));
+  syncTargetsScratch.circuitGlow =
+    reduced || lowStats ? circuitGlow : circuitGlow * (0.94 + 0.06 * Math.sin(nowMs * 0.003));
+  syncTargetsScratch.squash = reduced ? 0 : preset.squash;
+  syncTargetsScratch.blush = preset.blush;
+  syncTargetsScratch.trimFlash = trimFlash;
+
+  pet.model.lerpTowards(syncTargetsScratch, dtMs, 14);
+
   p.bobPhase = pet.bobPhaseMs;
-  p.bobAmp = (CONFIG.bob[state] || CONFIG.bob.idle).amp;
-  p.bodyScaleX = preset.bodyScaleX + squashAmount * 0.1;
-  p.bodyScaleY = preset.bodyScaleY - squashAmount * 0.12;
-  p.tilt = tilt;
+  p.bobAmp = reduced ? 0 : (CONFIG.bob[state] || CONFIG.bob.idle).amp;
   p.facing = pet.facing;
-  p.eyeOpen = eyeOpen;
-  p.happySquint = preset.happySquint;
-  p.eyeLookX = eyeLookX;
-  p.eyeLookY = eyeLookY;
+  p.eyeShape = eyeShape;
+  p.spinnerPhase = nowMs * 0.009;
+  p.happySquint = state === 'petted' && eyeShape !== 'heart' ? 1 : 0;
   p.eyeHue = traitHueOffset;
   p.eyeBrightness = eyeBrightness;
-  p.mouthOpen = mouthOpen;
-  p.earPerk = Math.max(-1, Math.min(1, earPerk));
   p.tailPhase = pet.tailPhase || 0;
-  p.tailWag = preset.tailWag;
-  p.circuitGlow = circuitGlow * (0.94 + 0.06 * Math.sin(nowMs * 0.003));
-  p.footPhase = state === 'walk' ? pet.footPhase || 0 : 0;
-  p.squash = preset.squash;
-  p.blush = preset.blush;
+  p.tailWag = reduced ? 0 : preset.tailWag;
+  p.footPhase = state === 'walk' && !reduced ? pet.footPhase || 0 : 0;
+  p.trimPulsePos = trimPulsePos;
 }
 
-function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true, nowMs = performance.now(), wallNowMs = Date.now() } = {}) {
+function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays = true, nowMs = performance.now(), wallNowMs = Date.now(), dtMs = 16 } = {}) {
   const dynColors = getDynamicColors(pet);
   const shakeOffsetX = pet.refuseHeadShakeMs > 0 ? Math.sin(pet.refuseHeadShakeMs * 0.045) * 4 : 0;
   const cx = x + width / 2 + shakeOffsetX;
@@ -2875,7 +2994,7 @@ function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays
   if (pet.model) {
     const m = pet.model.measure();
     const scale = height / m.height;
-    syncPetModelParams(pet, state, nowMs, wallNowMs);
+    syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs);
     pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.facing });
 
     if (drawWorldOverlays) {
@@ -3146,6 +3265,14 @@ function updatePetVisualDynamics(pet, dtMs) {
     }
   } else {
     pet.isBlinking = false;
+  }
+
+  if (pet.current === 'idle' && !petSettings.reducedMotion) {
+    pet.earTwitchTimerMs -= dtMs;
+    if (pet.earTwitchTimerMs <= 0) {
+      pet.earTwitchUntil = Date.now() + 220;
+      pet.earTwitchTimerMs = 4500 + Math.random() * 5500;
+    }
   }
 }
 
@@ -3456,6 +3583,7 @@ function animate(nowMs) {
     drawRobot(pet, pet.current, ctx, pet.x, pet.y + pet.currentBobOffset, pet.width, pet.height, {
       nowMs,
       wallNowMs,
+      dtMs,
     });
     diagDrawCallCount += 1;
   }
@@ -3759,6 +3887,8 @@ function stepMiniGame(nowMs) {
   if (miniGame.sparkX < 0 || miniGame.sparkX > w || miniGame.sparkY < 0 || miniGame.sparkY > h) {
     miniGame.lives -= 1;
     window.AudioManager?.play('game_miss');
+    const gpMiss = getPetRuntimeById(miniGame.targetPetId);
+    if (gpMiss) gpMiss.gameFlickerUntil = Date.now() + 260;
     updateGameHud();
     if (miniGame.lives <= 0) {
       endMiniGame();
@@ -4046,6 +4176,7 @@ function finalizeGestureOnMouseUp(triggerClick = true) {
       recordInteraction(pet);
       pet.lastEngagedAt = Date.now();
       pet.stats.mood = Math.min(100, pet.stats.mood + 2);
+      if (triggerClick) pet.squashT = 1;
       updateStatHeader();
       setState(pet, chatOpen && activeChatPetId === pet.id ? 'chat' : 'idle');
       if (gs.localDrag) {
@@ -4212,6 +4343,8 @@ gameCanvas.addEventListener('mousedown', (event) => {
   if (Math.hypot(gx - miniGame.sparkX, gy - miniGame.sparkY) <= 18) {
     miniGame.score += 1;
     window.AudioManager?.play('game_catch');
+    const gpCatch = getPetRuntimeById(miniGame.targetPetId);
+    if (gpCatch) gpCatch.gameFlashUntil = Date.now() + 220;
     updateGameHud();
     spawnSpark();
   }
@@ -4770,12 +4903,14 @@ function positionActivityBubble() {
   if (!targetPet) return;
   const bubbleW = activityBubble.offsetWidth || 180;
   const bubbleH = activityBubble.offsetHeight || 48;
-  const petCenterX = targetPet.x + targetPet.width / 2;
-  const left = Math.max(8, Math.min(window.innerWidth - bubbleW - 8, petCenterX - bubbleW / 2));
-  const placeBelow = targetPet.y - bubbleH - 12 < 8;
+  const headAnchor = getPetWorldAnchor(targetPet, 'anchorHead');
+  const groundAnchor = getPetWorldAnchor(targetPet, 'anchorGround');
+  const petCenterX = headAnchor.x;
+  const left = Math.max(8, Math.min(cachedViewportW - bubbleW - 8, petCenterX - bubbleW / 2));
+  const placeBelow = headAnchor.y - bubbleH - 12 < 8;
   const top = placeBelow
-    ? Math.min(window.innerHeight - bubbleH - 8, targetPet.y + targetPet.height + 10)
-    : Math.max(8, targetPet.y - bubbleH - 10);
+    ? Math.min(cachedViewportH - bubbleH - 8, groundAnchor.y + 10)
+    : Math.max(8, headAnchor.y - bubbleH - 10);
   activityBubble.style.left = `${Math.round(left)}px`;
   activityBubble.style.top = `${Math.round(top)}px`;
   if (activityTail) {

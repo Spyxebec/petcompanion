@@ -101,6 +101,8 @@
       tilt: 0,
       facing: 1,
       eyeOpen: 1,
+      eyeShape: 'normal', // 'normal' | 'closed' | 'squint' | 'heart' | 'wide' | 'spinner'
+      spinnerPhase: 0,
       happySquint: 0,
       eyeLookX: 0,
       eyeLookY: 0,
@@ -111,6 +113,8 @@
       tailPhase: 0,
       tailWag: 1,
       circuitGlow: 1,
+      trimPulsePos: -1, // -1 = off, 0..1 = traveling neck -> hem
+      trimFlash: 0,     // 0..1 = spike / catch flash
       footPhase: 0,
       squash: 0,
       blush: 0,
@@ -325,13 +329,13 @@
       ctx.closePath();
       ctx.fill();
 
-      const glow = Math.max(0.2, Math.min(1.4, p.circuitGlow));
+      const glow = Math.max(0.2, Math.min(1.5, p.circuitGlow + p.trimFlash * 0.5));
       ctx.lineCap = 'round';
       ctx.lineJoin = 'round';
 
       // Soft outer halo stroke
       ctx.strokeStyle = PALETTE.circuit;
-      ctx.globalAlpha = Math.min(0.42, 0.25 * glow);
+      ctx.globalAlpha = Math.min(0.45, 0.25 * glow);
       ctx.lineWidth = 13;
       ctx.beginPath();
       ctx.moveTo(-21, topY + 6);
@@ -350,7 +354,7 @@
       ctx.stroke();
 
       // Hem trim subtle glow
-      ctx.globalAlpha = Math.min(0.65, 0.45 * glow);
+      ctx.globalAlpha = Math.min(0.75, 0.45 * glow);
       ctx.lineWidth = 3.5;
       ctx.beginPath();
       ctx.moveTo(-botW / 2 + 4, botY - 3);
@@ -373,6 +377,20 @@
       ctx.arc(-21, topY + 21, 3.2, 0, Math.PI * 2);
       ctx.arc(21, topY + 21, 3.2, 0, Math.PI * 2);
       ctx.fill();
+
+      // Traveling neck->hem pulse wave (for chat/petted/eating/banter HUD)
+      if (p.trimPulsePos >= 0 && p.trimPulsePos <= 1) {
+        const pulseY = topY + 8 + p.trimPulsePos * (botY - topY - 24);
+        ctx.strokeStyle = PALETTE.circuitCore;
+        ctx.globalAlpha = 0.95;
+        ctx.lineWidth = 5;
+        ctx.beginPath();
+        ctx.moveTo(-21, pulseY);
+        ctx.lineTo(-21, pulseY + 14);
+        ctx.moveTo(21, pulseY);
+        ctx.lineTo(21, pulseY + 14);
+        ctx.stroke();
+      }
       ctx.restore();
 
       ctx.strokeStyle = OUTLINE;
@@ -578,13 +596,20 @@
 
       // Expressive luminous eyes
       const eyeColor = getEyeColor(p.eyeHue, p.eyeBrightness);
-      const eyeW = 19;
-      const eyeH = 34 * Math.max(0.05, p.eyeOpen);
+      const wideScale = p.eyeShape === 'wide' ? 1.18 : 1;
+      const eyeW = 19 * wideScale;
+      const eyeH = 34 * wideScale * Math.max(0.05, p.eyeOpen);
       const lx = p.eyeLookX * 6;
       const ly = p.eyeLookY * 4;
+      const resolvedShape =
+        p.happySquint > 0.5
+          ? 'squint'
+          : p.eyeShape === 'closed' || p.eyeOpen < 0.14
+            ? 'closed'
+            : p.eyeShape;
 
       ctx.save();
-      if (p.happySquint > 0.5) {
+      if (resolvedShape === 'squint') {
         ctx.strokeStyle = eyeColor;
         ctx.lineWidth = 6;
         ctx.lineCap = 'round';
@@ -595,7 +620,29 @@
         ctx.moveTo(15 + lx, 5 + ly);
         ctx.quadraticCurveTo(26 + lx, -9 + ly, 36 + lx, 5 + ly);
         ctx.stroke();
-      } else if (p.eyeOpen < 0.14) {
+      } else if (resolvedShape === 'heart') {
+        ctx.fillStyle = eyeColor;
+        for (let s = -1; s <= 1; s += 2) {
+          const hx = s * 23 + lx;
+          const hy = -2 + ly;
+          ctx.beginPath();
+          ctx.moveTo(hx, hy + 10);
+          ctx.bezierCurveTo(hx - 14, hy - 2, hx - 12, hy - 14, hx, hy - 5);
+          ctx.bezierCurveTo(hx + 12, hy - 14, hx + 14, hy - 2, hx, hy + 10);
+          ctx.fill();
+        }
+      } else if (resolvedShape === 'spinner') {
+        ctx.strokeStyle = eyeColor;
+        ctx.lineWidth = 5;
+        ctx.lineCap = 'round';
+        const a = p.spinnerPhase;
+        ctx.beginPath();
+        ctx.arc(-22 + lx, -2 + ly, 11, a, a + Math.PI * 1.35);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(22 + lx, -2 + ly, 11, -a, -a + Math.PI * 1.35);
+        ctx.stroke();
+      } else if (resolvedShape === 'closed') {
         ctx.strokeStyle = eyeColor;
         ctx.lineWidth = 5.5;
         ctx.lineCap = 'round';
@@ -688,6 +735,8 @@
       renderParams.tilt = params.tilt;
       renderParams.facing = opts.facing ?? params.facing;
       renderParams.eyeOpen = params.eyeOpen;
+      renderParams.eyeShape = params.eyeShape;
+      renderParams.spinnerPhase = params.spinnerPhase;
       renderParams.happySquint = params.happySquint;
       renderParams.eyeLookX = params.eyeLookX;
       renderParams.eyeLookY = params.eyeLookY;
@@ -698,6 +747,8 @@
       renderParams.tailPhase = params.tailPhase;
       renderParams.tailWag = params.tailWag;
       renderParams.circuitGlow = params.circuitGlow;
+      renderParams.trimPulsePos = params.trimPulsePos;
+      renderParams.trimFlash = params.trimFlash;
       renderParams.footPhase = params.footPhase;
       renderParams.squash = params.squash;
       renderParams.blush = params.blush;
@@ -737,14 +788,39 @@
       ctx.restore();
     }
 
+    function lerpTowards(targets, dtMs, speed = 12) {
+      const alpha = 1 - Math.exp(-speed * Math.max(0, dtMs) / 1000);
+      if (typeof targets.bodyScaleX === 'number') params.bodyScaleX += (targets.bodyScaleX - params.bodyScaleX) * alpha;
+      if (typeof targets.bodyScaleY === 'number') params.bodyScaleY += (targets.bodyScaleY - params.bodyScaleY) * alpha;
+      if (typeof targets.tilt === 'number') params.tilt += (targets.tilt - params.tilt) * alpha;
+      if (typeof targets.eyeOpen === 'number') params.eyeOpen += (targets.eyeOpen - params.eyeOpen) * alpha;
+      if (typeof targets.eyeLookX === 'number') params.eyeLookX += (targets.eyeLookX - params.eyeLookX) * alpha;
+      if (typeof targets.eyeLookY === 'number') params.eyeLookY += (targets.eyeLookY - params.eyeLookY) * alpha;
+      if (typeof targets.mouthOpen === 'number') params.mouthOpen += (targets.mouthOpen - params.mouthOpen) * alpha;
+      if (typeof targets.earPerk === 'number') params.earPerk += (targets.earPerk - params.earPerk) * alpha;
+      if (typeof targets.circuitGlow === 'number') params.circuitGlow += (targets.circuitGlow - params.circuitGlow) * alpha;
+      if (typeof targets.squash === 'number') params.squash += (targets.squash - params.squash) * alpha;
+      if (typeof targets.blush === 'number') params.blush += (targets.blush - params.blush) * alpha;
+      if (typeof targets.trimFlash === 'number') params.trimFlash += (targets.trimFlash - params.trimFlash) * alpha;
+    }
+
     return {
       params,
       draw,
       setParams(next) {
         Object.assign(params, next);
       },
+      lerpTowards,
       measure() {
-        return { width: 180, height: 240, hitRadius: 92, dropRadius: 40 };
+        return {
+          width: 180,
+          height: 240,
+          hitRadius: 92,
+          dropRadius: 40,
+          anchorHead: { x: 0, y: -230 },
+          anchorMouth: { x: 0, y: -124 },
+          anchorGround: { x: 0, y: 0 },
+        };
       },
     };
   }

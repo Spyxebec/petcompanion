@@ -313,3 +313,53 @@ test('redactSecretsDeep redacts API keys and tokens in exported state', () => {
   assert.equal(redacted.nested.apiToken, '[REDACTED]');
   assert.equal(redacted.nested.safeName, 'Bolt');
 });
+
+const { createCyberCatModel } = require('../models/cyberCat');
+
+test('CyberCatModel measure() exposes anchors, lerpTowards is dt-based, and draw() runs cleanly', () => {
+  const m1 = createCyberCatModel();
+  const m2 = createCyberCatModel();
+  // Independent per-instance params
+  m1.setParams({ earPerk: 0.9 });
+  assert.notEqual(m1.params.earPerk, m2.params.earPerk);
+
+  const metrics = m1.measure();
+  assert.equal(metrics.width, 180);
+  assert.equal(metrics.height, 240);
+  assert.equal(metrics.dropRadius, 40);
+  assert.ok(metrics.anchorHead && typeof metrics.anchorHead.y === 'number');
+  assert.ok(metrics.anchorMouth && typeof metrics.anchorMouth.y === 'number');
+  assert.ok(metrics.anchorGround && metrics.anchorGround.y === 0);
+
+  // dt-based lerp advances smoothly
+  m2.lerpTowards({ earPerk: 1 }, 16, 12);
+  assert.ok(m2.params.earPerk > 0 && m2.params.earPerk < 1);
+
+  const noop = () => {};
+  const mockCtx = {
+    save: noop,
+    restore: noop,
+    translate: noop,
+    rotate: noop,
+    scale: noop,
+    beginPath: noop,
+    closePath: noop,
+    moveTo: noop,
+    lineTo: noop,
+    arcTo: noop,
+    arc: noop,
+    ellipse: noop,
+    bezierCurveTo: noop,
+    quadraticCurveTo: noop,
+    fill: noop,
+    stroke: noop,
+    clip: noop,
+    fillRect: noop,
+    createLinearGradient: () => ({ addColorStop: noop }),
+  };
+
+  for (const eyeShape of ['normal', 'closed', 'squint', 'heart', 'wide', 'spinner']) {
+    m1.setParams({ eyeShape, trimPulsePos: 0.5, trimFlash: 0.8 });
+    m1.draw(mockCtx, { x: 100, y: 240, scale: 0.32, facing: -1 });
+  }
+});

@@ -602,6 +602,7 @@ function createDefaultState(now = Date.now()) {
       sleepHours: { start: 22, end: 7 },
       proactiveEnabled: true,
       awarenessEnabled: true,
+      reducedMotion: false,
       llm: {
         firstTokenTimeoutMs: 10000,
         totalTimeoutMs: 90000,
@@ -740,6 +741,10 @@ function sanitizeState(raw, now = Date.now()) {
         typeof settings.awarenessEnabled === 'boolean'
           ? settings.awarenessEnabled
           : defaults.settings.awarenessEnabled,
+      reducedMotion:
+        typeof settings.reducedMotion === 'boolean'
+          ? settings.reducedMotion
+          : defaults.settings.reducedMotion,
       llm: {
         firstTokenTimeoutMs:
           Number.isFinite(settings.llm?.firstTokenTimeoutMs) && settings.llm.firstTokenTimeoutMs >= 1000
@@ -1178,6 +1183,9 @@ function mergeStateDiff(diff) {
         : {}),
       ...(typeof s.awarenessEnabled === 'boolean'
         ? { awarenessEnabled: s.awarenessEnabled }
+        : {}),
+      ...(typeof s.reducedMotion === 'boolean'
+        ? { reducedMotion: s.reducedMotion }
         : {}),
       ...(s.llm && typeof s.llm === 'object'
         ? {
@@ -3661,6 +3669,22 @@ function buildTrayMenu(contextPetId = null) {
         persistedState.settings = {
           ...persistedState.settings,
           proactiveEnabled: Boolean(menuItem.checked),
+        };
+        flushSaveSync();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('pet:settings', persistedState.settings);
+        }
+      },
+    },
+    {
+      label: 'Reduced motion',
+      type: 'checkbox',
+      checked: Boolean(persistedState?.settings?.reducedMotion),
+      click: (menuItem) => {
+        if (!persistedState) return;
+        persistedState.settings = {
+          ...persistedState.settings,
+          reducedMotion: Boolean(menuItem.checked),
         };
         flushSaveSync();
         if (mainWindow && !mainWindow.isDestroyed()) {
