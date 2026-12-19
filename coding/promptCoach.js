@@ -650,6 +650,76 @@ function parsePromptCoachCommand(text) {
   return { type: 'clarification', text: trimmed };
 }
 
+function createPromptReviewSessionState() {
+  return {
+    phase: 'initial', // 'initial' | 'awaitingClarify' | 'finalized'
+    originalText: '',
+    originalPreview200: '',
+    lastImprovedText: '',
+    needsClarification: false,
+    answers: [],
+  };
+}
+
+/**
+ * Pure turn router for Prompt Enhancer mode:
+ * - awaitingClarify + non-keyword -> finalize with answer
+ * - finalized / initial (no pending question) + non-keyword -> enhance as a NEW prompt immediately
+ * - follow-up keyword -> targeted rewrite / why / compare / expand / save
+ * - /clear, /exit, /cancel, done, unknown /... -> local exit/reset/error without LLM
+ */
+function routePromptReviewTurn(session = {}, rawInput = '') {
+  const cmd = parsePromptCoachCommand(rawInput);
+  if (cmd.type === 'empty') {
+    return { action: 'empty', cmd, needsLlm: false };
+  }
+  if (cmd.type === 'clear') {
+    return { action: 'clear', cmd, needsLlm: false, message: 'Cleared prompt review.' };
+  }
+  if (cmd.type === 'exit') {
+    return { action: 'exit', cmd, needsLlm: false };
+  }
+  if (cmd.type === 'unknown-command') {
+    return {
+      action: 'unknown-command',
+      cmd,
+      needsLlm: false,
+      error: 'Unknown command. Try /clear or re-open prompt review.',
+    };
+  }
+  if (cmd.type === 'expand' || cmd.type === 'compare' || cmd.type === 'save') {
+    return { action: cmd.type, cmd, needsLlm: false };
+  }
+
+  if (cmd.type === 'clarification') {
+    const phase = session?.phase || 'initial';
+    if (phase === 'awaitingClarify' || Boolean(session?.needsClarification)) {
+      return {
+        action: 'finalize',
+        cmd,
+        needsLlm: true,
+        promptCoachAction: 'finalize',
+        answerText: cmd.text,
+      };
+    }
+    return {
+      action: 'review',
+      cmd,
+      needsLlm: true,
+      promptCoachAction: 'review',
+      isNewPrompt: true,
+      newPromptText: cmd.text,
+    };
+  }
+
+  return {
+    action: cmd.mode,
+    cmd,
+    needsLlm: true,
+    promptCoachAction: cmd.mode,
+  };
+}
+
 /**
  * Produce concise Before/After blocks (<= 200 chars each).
  */
@@ -780,6 +850,8 @@ module.exports = {
   postProcessPromptReviewReply,
   postProcessPromptRewriteReply,
   parsePromptCoachCommand,
+  createPromptReviewSessionState,
+  routePromptReviewTurn,
   formatCompareBlocks,
   addPrompt,
   updatePrompt,

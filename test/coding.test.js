@@ -30,6 +30,8 @@ const {
   postProcessPromptReviewReply,
   postProcessPromptRewriteReply,
   parsePromptCoachCommand,
+  createPromptReviewSessionState,
+  routePromptReviewTurn,
   formatCompareBlocks,
   addPrompt,
   updatePrompt,
@@ -425,6 +427,78 @@ test('promptCoach: command routing covers /clear, /exit, unknown slash, follow-u
   assert.ok(cmp.after.length <= 200);
   assert.match(cmp.text, /Before:/);
   assert.match(cmp.text, /After:/);
+});
+
+test('promptCoach: UX routing enhances new prompts directly after finalize, keeps /clear local, isolates explain', () => {
+  const session = createPromptReviewSessionState();
+  assert.equal(session.phase, 'initial');
+
+  // After finalize, typing a brand new prompt enhances it immediately without needing Ctrl+Alt+P
+  const finalizedSession = { ...session, phase: 'finalized', originalText: 'make me a cat', lastImprovedText: 'Cozy cat prompt' };
+  const newPromptTurn = routePromptReviewTurn(finalizedSession, 'write a bedtime story about a sleepy fox');
+  assert.equal(newPromptTurn.action, 'review');
+  assert.equal(newPromptTurn.isNewPrompt, true);
+  assert.equal(newPromptTurn.needsLlm, true);
+  assert.equal(newPromptTurn.newPromptText, 'write a bedtime story about a sleepy fox');
+
+  // While awaitingClarify, non-keyword routes to finalize
+  const clarifySession = { ...session, phase: 'awaitingClarify', needsClarification: true, originalText: 'make me a cat' };
+  const clarifyTurn = routePromptReviewTurn(clarifySession, 'fluffy and cozy');
+  assert.equal(clarifyTurn.action, 'finalize');
+  assert.equal(clarifyTurn.needsLlm, true);
+  assert.equal(clarifyTurn.answerText, 'fluffy and cozy');
+
+  // While finalized, follow-up keywords still work
+  const shorterTurn = routePromptReviewTurn(finalizedSession, 'shorter');
+  assert.equal(shorterTurn.action, 'shorter');
+  assert.equal(shorterTurn.needsLlm, true);
+
+  // /clear and exit words never invoke LLM
+  const clearTurn = routePromptReviewTurn(finalizedSession, '/clear');
+  assert.equal(clearTurn.action, 'clear');
+  assert.equal(clearTurn.needsLlm, false);
+  assert.equal(clearTurn.message, 'Cleared prompt review.');
+
+  for (const exitWord of ['/exit', '/cancel', 'done']) {
+    const exitTurn = routePromptReviewTurn(finalizedSession, exitWord);
+    assert.equal(exitTurn.action, 'exit');
+    assert.equal(exitTurn.needsLlm, false);
+  }
+
+  // Explain clipboard path remains completely isolated from Prompt Enhancer
+  const explainBuilt = buildExplainPrompt('Clear cat', 'const x = a ?? b;');
+  assert.equal(/Improved prompt:/i.test(explainBuilt.system), false);
+  const explainOut = postProcessExplainReply('This uses the nullish coalescing operator to fall back to b only when a is null or undefined. Check whether empty strings should also fall back.', 'const x = a ?? b;');
+  assert.equal(/Improved prompt:/i.test(explainOut), false);
+  assert.equal(explainOut.length <= 420, true);
+});
+
+test('promptCoach: Ctrl+Alt+P entry UI + direct input + clipboard preview wiring in index.html & renderer.js', () => {
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  const renderer = fs.readFileSync(path.join(__dirname, '..', 'renderer.js'), 'utf8');
+  const mainJs = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+
+  // Entry bubble contains typed prompt input + Review submit + Review clipboard + Cancel + pointer-events
+  assert.match(html, /id="coding-preview-input-form"/);
+  assert.match(html, /id="coding-preview-input"/);
+  assert.match(html, /placeholder="Type a prompt to improve\.\.\."/);
+  assert.match(html, /id="coding-preview-send"[^>]*>Review</);
+  assert.match(html, /id="coding-preview-confirm"/);
+  assert.match(html, /id="coding-preview-cancel"/);
+  assert.match(html, /\.coding-preview-bubble\.open[\s\S]*pointer-events:\s*auto/);
+
+  // Ctrl+Alt+P checks existing chat draft first, otherwise opens entry UI with showPromptInput: true
+  assert.match(renderer, /if \(payload\.action === 'promptReview'\) \{[\s\S]*existingDraft[\s\S]*beginPromptReviewDraftFlow\(existingDraft\)/);
+  assert.match(renderer, /confirmLabel:\s*'Review clipboard'[\s\S]*showPromptInput:\s*true/);
+  // When clipboard is empty, entry UI still opens with input (showConfirm: false, showPromptInput: true)
+  assert.match(renderer, /if \(payload\.empty\) \{[\s\S]*showConfirm:\s*false,[\s\S]*showPromptInput:\s*true/);
+  // Explain clipboard hotkey does NOT enable showPromptInput
+  const explainBlock = renderer.match(/if \(payload\.action === 'explain'\) \{[\s\S]*?return;\n\s*\}/);
+  assert.ok(explainBlock, 'explain hotkey block missing');
+  assert.equal(/showPromptInput/.test(explainBlock[0]), false);
+
+  // Main hotkey focuses window on Ctrl+Alt+P so typed input works immediately
+  assert.match(mainJs, /promptReview:\s*\(\)\s*=>\s*\{[\s\S]*showWindowFromTray\(\{\s*focus:\s*true\s*\}\)/);
 });
 
 test('promptCoach: library helpers CRUD + search + 100-entry max cap', () => {

@@ -111,7 +111,8 @@ const { buildDuckPrompt, buildExplainPrompt, buildJournalPrompt } = require('./c
 const {
   buildPromptReviewPrompt,
   buildPromptRewritePrompt,
-  parsePromptCoachCommand,
+  createPromptReviewSessionState,
+  routePromptReviewTurn,
   formatCompareBlocks,
   addPrompt,
   removePrompt,
@@ -1910,14 +1911,7 @@ let pendingExplainSnippet = null;
 let pendingExplainCloudSnippet = null;
 let pendingPromptReviewClipboard = null;
 
-const activePromptReviewSession = {
-  originalPreview200: '',
-  originalText: '',
-  lastImprovedText: '',
-  needsClarification: false,
-  phase: 'initial', // 'initial' | 'awaitingClarify' | 'finalized'
-  answers: [],
-};
+const activePromptReviewSession = createPromptReviewSessionState();
 
 const focusRuntime = {
   active: false,
@@ -2242,7 +2236,9 @@ function refreshCodingShortcuts() {
     promptReview: () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
       const rawText = String(clipboard.readText() || '').trim();
+      showWindowFromTray({ focus: true });
       if (!rawText) {
+        pendingPromptReviewClipboard = null;
         mainWindow.webContents.send('coding:hotkey', {
           action: 'promptReview',
           empty: true,
@@ -2252,7 +2248,6 @@ function refreshCodingShortcuts() {
       }
       pendingPromptReviewClipboard = rawText.slice(0, 8000);
       const preview = pendingPromptReviewClipboard.replace(/\s+/g, ' ').trim().slice(0, 80);
-      showWindowFromTray({ focus: false });
       mainWindow.webContents.send('coding:hotkey', {
         action: 'promptReview',
         empty: false,
@@ -5782,7 +5777,15 @@ function registerIpcHandlers() {
       return { ok: false, error: 'Follow-up text is required.' };
     }
 
-    const cmd = parsePromptCoachCommand(keyword);
+    const effectivePhase = payload.phase || activePromptReviewSession.phase;
+    const routed = routePromptReviewTurn(
+      {
+        phase: effectivePhase,
+        needsClarification: activePromptReviewSession.needsClarification,
+      },
+      keyword,
+    );
+    const cmd = routed.cmd;
     const basePrompt = (typeof currentPrompt === 'string' && currentPrompt.trim())
       ? currentPrompt.trim().slice(0, 8000)
       : activePromptReviewSession.originalText;
@@ -5790,25 +5793,25 @@ function registerIpcHandlers() {
       ? lastImproved.trim().slice(0, 8000)
       : activePromptReviewSession.lastImprovedText;
 
-    if (cmd.type === 'clear') {
+    if (routed.action === 'clear') {
       clearPromptReviewSessionMemory();
-      return { ok: true, action: 'clear', message: 'Cleared prompt review.' };
+      return { ok: true, action: 'clear', message: routed.message };
     }
 
-    if (cmd.type === 'exit') {
+    if (routed.action === 'exit') {
       clearPromptReviewSessionMemory();
       return { ok: true, action: 'exit' };
     }
 
-    if (cmd.type === 'unknown-command') {
+    if (routed.action === 'unknown-command') {
       return {
         ok: false,
         action: 'unknown-command',
-        error: 'Unknown command. Try /clear or re-open prompt review.',
+        error: routed.error,
       };
     }
 
-    if (cmd.type === 'expand') {
+    if (routed.action === 'expand') {
       return {
         ok: true,
         action: 'expand',
@@ -5817,7 +5820,7 @@ function registerIpcHandlers() {
       };
     }
 
-    if (cmd.type === 'compare') {
+    if (routed.action === 'compare') {
       if (!basePrompt && !latestRewrite) {
         return { ok: false, action: 'compare', error: 'Run a review first before comparing.' };
       }
@@ -5828,7 +5831,7 @@ function registerIpcHandlers() {
       return { ok: true, action: 'compare', ...blocks };
     }
 
-    if (cmd.type === 'save') {
+    if (routed.action === 'save') {
       const bodyToSave = latestRewrite || basePrompt;
       if (!bodyToSave) {
         return { ok: false, action: 'save', error: 'Nothing to save yet.' };
@@ -5848,43 +5851,47 @@ function registerIpcHandlers() {
       };
     }
 
-    if (!basePrompt) {
-      return { ok: false, error: 'No active prompt draft in session. Paste a prompt or press Ctrl+Alt+P.' };
-    }
-
     const reqId = typeof requestId === 'string' && requestId.trim()
       ? requestId.trim()
       : `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
-    if (cmd.type === 'clarification') {
-      const effectivePhase = payload.phase || activePromptReviewSession.phase;
-      if (effectivePhase === 'awaitingClarify' || activePromptReviewSession.needsClarification) {
-        const nextAnswers = Array.isArray(payload.answers) && payload.answers.length > 0
-          ? payload.answers.slice(-5).map((a) => String(a || '').slice(0, 1000))
-          : [...activePromptReviewSession.answers, cmd.text.slice(0, 1000)];
-        activePromptReviewSession.answers = nextAnswers;
-        activePromptReviewSession.phase = 'finalized';
-        activePromptReviewSession.needsClarification = false;
-        enqueueLlmRequest(_event.sender, {
-          requestId: reqId,
-          context: {
-            ...buildSafePetCtx(petContext),
-            requestType: 'user',
-            mode: 'promptReview',
-            promptCoachAction: 'finalize',
-            expanded: Boolean(expanded),
-            cloudConfirmed: Boolean(cloudConfirmed),
-            _rawPrompt: basePrompt,
-            _lastImproved: latestRewrite,
-            _answers: nextAnswers,
-          },
-        });
-        return { ok: true, action: 'finalize', requestId: reqId };
-      }
+    if (routed.isNewPrompt) {
+      pendingPromptReviewClipboard = null;
+      activePromptReviewSession.originalText = routed.newPromptText.slice(0, 8000);
+      activePromptReviewSession.originalPreview200 = activePromptReviewSession.originalText
+        .replace(/\s+/g, ' ')
+        .trim()
+        .slice(0, 200);
+      activePromptReviewSession.lastImprovedText = '';
+      activePromptReviewSession.needsClarification = false;
+      activePromptReviewSession.phase = 'initial';
+      activePromptReviewSession.answers = [];
+      enqueueLlmRequest(_event.sender, {
+        requestId: reqId,
+        context: {
+          ...buildSafePetCtx(petContext),
+          requestType: 'user',
+          mode: 'promptReview',
+          promptCoachAction: 'review',
+          expanded: Boolean(expanded),
+          cloudConfirmed: Boolean(cloudConfirmed),
+          _rawPrompt: activePromptReviewSession.originalText,
+        },
+      });
+      return { ok: true, action: 'review', isNewPrompt: true, requestId: reqId };
+    }
 
-      const combined = `${basePrompt}\n\nAdditional user clarification: ${cmd.text}`;
-      activePromptReviewSession.originalText = combined.slice(0, 8000);
+    if (!basePrompt) {
+      return { ok: false, error: 'No active prompt draft in session. Paste a prompt or press Ctrl+Alt+P.' };
+    }
+
+    if (routed.action === 'finalize') {
+      const nextAnswers = Array.isArray(payload.answers) && payload.answers.length > 0
+        ? payload.answers.slice(-5).map((a) => String(a || '').slice(0, 1000))
+        : [...activePromptReviewSession.answers, routed.answerText.slice(0, 1000)];
+      activePromptReviewSession.answers = nextAnswers;
       activePromptReviewSession.phase = 'finalized';
+      activePromptReviewSession.needsClarification = false;
       enqueueLlmRequest(_event.sender, {
         requestId: reqId,
         context: {
@@ -5896,7 +5903,7 @@ function registerIpcHandlers() {
           cloudConfirmed: Boolean(cloudConfirmed),
           _rawPrompt: basePrompt,
           _lastImproved: latestRewrite,
-          _answers: [cmd.text.slice(0, 1000)],
+          _answers: nextAnswers,
         },
       });
       return { ok: true, action: 'finalize', requestId: reqId };

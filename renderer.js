@@ -396,9 +396,13 @@ const codingPreviewBubble = document.getElementById('coding-preview-bubble');
 const codingPreviewTitleEl = document.getElementById('coding-preview-title');
 const codingPreviewSnippetEl = document.getElementById('coding-preview-snippet');
 const codingPreviewNoteEl = document.getElementById('coding-preview-note');
+const codingPreviewInputForm = document.getElementById('coding-preview-input-form');
+const codingPreviewInput = document.getElementById('coding-preview-input');
+const codingPreviewSendBtn = document.getElementById('coding-preview-send');
 const codingPreviewConfirmBtn = document.getElementById('coding-preview-confirm');
 const codingPreviewCancelBtn = document.getElementById('coding-preview-cancel');
 const codingPreviewTailEl = document.getElementById('coding-preview-tail');
+let previewBubbleTookFocus = false;
 const codingSettingsModal = document.getElementById('coding-settings-modal');
 const journalPanelModal = document.getElementById('journal-panel');
 const promptLibraryModal = document.getElementById('prompt-library-modal');
@@ -2771,6 +2775,9 @@ async function closeChat() {
   }
   if (chatMode === 'promptReview' || chatMode === 'explain') {
     window.petAPI?.cancelCodingPreview?.(chatMode);
+    if (chatMode === 'promptReview') {
+      resetPromptReviewSession();
+    }
   }
   promptCoachExpandedNext = false;
   chatMode = 'chat';
@@ -5647,10 +5654,10 @@ function updateChatHeaderModeUI() {
     chatInput.maxLength = 2000;
     chatInput.placeholder = 'Talk through the bug ("solved" exits, "just tell me" solves)...';
   } else if (chatMode === 'promptReview') {
-    chatTitleEl.textContent = 'Prompt enhancer (Esc or "done")';
+    chatTitleEl.textContent = 'Prompt review (Esc or "done")';
     chatModeExitBtn?.classList.add('visible');
     chatInput.maxLength = 4000;
-    chatInput.placeholder = 'shorter · add examples · add vibe · more specific · why · save · compare · expand · done';
+    chatInput.placeholder = 'Type a prompt to improve or a follow-up (shorter, add vibe, save, done)...';
   } else if (chatMode === 'explain') {
     chatTitleEl.textContent = 'Explain snippet (Esc to exit)';
     chatModeExitBtn?.classList.add('visible');
@@ -5692,7 +5699,15 @@ chatModeExitBtn?.addEventListener('click', () => {
 function hideCodingPreviewBubble() {
   previewBubbleOpen = false;
   codingPreviewBubble?.classList.remove('open');
+  if (codingPreviewInputForm) codingPreviewInputForm.style.display = 'none';
+  if (codingPreviewInput) codingPreviewInput.value = '';
   pendingPreviewContext = null;
+  if (previewBubbleTookFocus) {
+    previewBubbleTookFocus = false;
+    if (!chatOpen && !adoptModalState.open && !miniGame.open && !anyCodingModalOpen()) {
+      window.petAPI?.setChatMode?.(false);
+    }
+  }
   updateMouseCapture();
 }
 
@@ -5704,7 +5719,18 @@ function cancelCodingPreviewUi() {
   }
 }
 
-function showCodingPreviewBubble({ title, snippetText, noteText = '', confirmLabel = 'Confirm', cancelLabel = 'Cancel', showConfirm = true, context = null }) {
+function showCodingPreviewBubble({
+  title,
+  snippetText,
+  noteText = '',
+  confirmLabel = 'Confirm',
+  cancelLabel = 'Cancel',
+  showConfirm = true,
+  showPromptInput = false,
+  promptInputPlaceholder = 'Type a prompt to improve...',
+  promptInputSubmitLabel = 'Review',
+  context = null,
+}) {
   if (!codingPreviewBubble) return;
   pendingPreviewContext = context;
   codingPreviewTitleEl.textContent = title || 'Preview';
@@ -5722,6 +5748,17 @@ function showCodingPreviewBubble({ title, snippetText, noteText = '', confirmLab
     codingPreviewNoteEl.textContent = '';
     codingPreviewNoteEl.style.display = 'none';
   }
+  if (codingPreviewInputForm && codingPreviewInput) {
+    if (showPromptInput) {
+      codingPreviewInputForm.style.display = 'flex';
+      codingPreviewInput.value = '';
+      codingPreviewInput.placeholder = promptInputPlaceholder;
+      if (codingPreviewSendBtn) codingPreviewSendBtn.textContent = promptInputSubmitLabel;
+    } else {
+      codingPreviewInputForm.style.display = 'none';
+      codingPreviewInput.value = '';
+    }
+  }
   codingPreviewConfirmBtn.textContent = confirmLabel;
   codingPreviewConfirmBtn.style.display = showConfirm ? 'inline-flex' : 'none';
   codingPreviewCancelBtn.textContent = cancelLabel;
@@ -5729,10 +5766,38 @@ function showCodingPreviewBubble({ title, snippetText, noteText = '', confirmLab
   codingPreviewBubble.classList.add('open');
   updateMouseCapture();
   positionCodingPreviewBubble({ force: true });
+
+  if (showPromptInput && codingPreviewInput) {
+    if (!chatOpen) {
+      previewBubbleTookFocus = true;
+      window.petAPI?.setChatMode?.(true)?.then?.(() => {
+        if (previewBubbleOpen) codingPreviewInput.focus({ preventScroll: true });
+      });
+    }
+    codingPreviewInput.focus({ preventScroll: true });
+  }
 }
 
 codingPreviewCancelBtn?.addEventListener('click', () => {
   cancelCodingPreviewUi();
+});
+
+codingPreviewInput?.addEventListener('keydown', (event) => {
+  if (event.key === 'Enter') {
+    event.stopPropagation();
+  }
+});
+
+codingPreviewInputForm?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  event.stopPropagation();
+  const typed = (codingPreviewInput?.value || '').trim();
+  if (!typed) {
+    codingPreviewInput?.focus({ preventScroll: true });
+    return;
+  }
+  hideCodingPreviewBubble();
+  await beginPromptReviewDraftFlow(typed);
 });
 
 function appendNonPersistedSystemNote(text) {
@@ -5807,6 +5872,9 @@ window.petAI?.onDone?.((data) => {
     window.AudioManager?.play('error');
   } else if (kind === 'explain' || kind === 'promptReview') {
     window.AudioManager?.play('reply', { gainScale: 0.75 });
+  }
+  if (kind === 'promptReview' && chatOpen) {
+    chatInput.focus({ preventScroll: true });
   }
 });
 
@@ -5928,12 +5996,34 @@ codingPreviewConfirmBtn?.addEventListener('click', async () => {
 async function beginClipboardPromptReviewPreview() {
   const res = await window.petAPI?.startPromptReview?.('clipboard');
   if (!res?.ok) {
+    if (res?.empty) {
+      if (chatOpen) {
+        chatMode = 'promptReview';
+        resetPromptReviewSession();
+        updateChatHeaderModeUI();
+        chatMessagesEl.replaceChildren();
+        appendNonPersistedSystemNote('Prompt review ready — type a prompt below to improve.');
+        chatInput.focus({ preventScroll: true });
+      } else {
+        showCodingPreviewBubble({
+          title: 'Prompt review',
+          noteText: '',
+          cancelLabel: 'Cancel',
+          showConfirm: false,
+          showPromptInput: true,
+          promptInputPlaceholder: 'Type a prompt to improve...',
+          promptInputSubmitLabel: 'Review',
+          context: { mode: 'promptReview', type: 'preview' },
+        });
+      }
+      return;
+    }
     if (chatOpen) {
       appendMessageElement('pet', res?.error || 'Enable Prompt Coach in Coding helper settings first.');
     } else {
       showCodingPreviewBubble({
         title: 'Prompt review',
-        noteText: res?.error || 'Clipboard is empty.',
+        noteText: res?.error || 'Prompt Coach is disabled.',
         showConfirm: false,
         cancelLabel: 'Close',
         context: { mode: 'promptReview', type: 'offline' },
@@ -5942,12 +6032,15 @@ async function beginClipboardPromptReviewPreview() {
     return;
   }
   showCodingPreviewBubble({
-    title: 'Review clipboard prompt?',
+    title: 'Prompt review',
     snippetText: res.preview,
     noteText: 'Runs locally via Ollama first. Never saved unless you type "save".',
-    confirmLabel: 'Review',
+    confirmLabel: 'Review clipboard',
     cancelLabel: 'Cancel',
     showConfirm: true,
+    showPromptInput: true,
+    promptInputPlaceholder: 'Type a prompt to improve...',
+    promptInputSubmitLabel: 'Review',
     context: { mode: 'promptReview', type: 'preview' },
   });
 }
@@ -5955,15 +6048,18 @@ async function beginClipboardPromptReviewPreview() {
 async function beginPromptReviewDraftFlow(draftText) {
   const res = await window.petAPI?.startPromptReview?.('draft', draftText);
   if (!res?.ok) {
+    if (!chatOpen) await openChat(getActiveChatPet());
     appendMessageElement('pet', res?.error || 'Prompt Coach is disabled in Coding helper settings.');
     return;
   }
   chatMode = 'promptReview';
+  if (!chatOpen) await openChat(getActiveChatPet());
   updateChatHeaderModeUI();
   resetPromptReviewSession();
   promptReviewSession.originalPrompt = draftText;
   chatMessagesEl.replaceChildren();
   appendNonPersistedSystemNote(`Enhancing draft: ${res.preview}${draftText.length > 80 ? '...' : ''}`);
+  chatInput.focus({ preventScroll: true });
 
   const expandedFlag = promptCoachExpandedNext;
   promptCoachExpandedNext = false;
@@ -5984,8 +6080,8 @@ async function handlePromptReviewFollowupInput(trimmed) {
   const reqId = `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const expandedFlag = promptCoachExpandedNext;
 
-  const isClarifyAnswer = promptReviewSession.phase === 'awaitingClarify'
-    && !/^(?:shorter|add examples|more specific|add format|add constraints|add[- ]vibe|more vibe|vibe|why|compare|expand|save|done|exit)\b/i.test(trimmed);
+  const isFollowupKeyword = /^(?:shorter|add examples|more specific|add format|add constraints|add[- ]vibe|more vibe|vibe|why|compare|expand|save|done|exit)\b/i.test(trimmed);
+  const isClarifyAnswer = promptReviewSession.phase === 'awaitingClarify' && !isFollowupKeyword;
   const nextAnswers = isClarifyAnswer
     ? [...promptReviewSession.answers, trimmed].slice(-5)
     : promptReviewSession.answers.slice();
@@ -6028,7 +6124,13 @@ async function handlePromptReviewFollowupInput(trimmed) {
     return;
   }
 
-  appendMessageElement('user', trimmed);
+  if (res.isNewPrompt || (res.action === 'review' && !isClarifyAnswer)) {
+    resetPromptReviewSession();
+    promptReviewSession.originalPrompt = trimmed;
+    appendMessageElement('user', trimmed);
+  } else {
+    appendMessageElement('user', trimmed);
+  }
   if (res.action === 'expand') {
     promptCoachExpandedNext = true;
     appendMessageElement('pet', res.message || 'Expanded length unlocked for the next reply.');
@@ -6049,7 +6151,7 @@ async function handlePromptReviewFollowupInput(trimmed) {
     promptReviewSession.phase = 'finalized';
   }
 
-  // LLM rewrite / why / finalize request queued
+  // LLM review / rewrite / why / finalize request queued
   promptCoachExpandedNext = false;
   pendingPreviewContext = { retryFollowupKeyword: trimmed };
   startWaitingForMainCodingRequest(res.requestId || reqId, 'promptReview');
@@ -6365,22 +6467,34 @@ window.petAPI?.onCodingHotkey?.(async (payload) => {
     return;
   }
   if (payload.action === 'promptReview') {
+    const existingDraft = chatOpen ? chatInput.value.trim() : '';
+    if (existingDraft) {
+      chatInput.value = '';
+      await beginPromptReviewDraftFlow(existingDraft);
+      return;
+    }
     if (payload.empty) {
       showCodingPreviewBubble({
         title: 'Prompt review',
-        noteText: 'Clipboard is empty — copy a prompt or type /review <text> in chat.',
+        noteText: '',
+        cancelLabel: 'Cancel',
         showConfirm: false,
-        cancelLabel: 'Close',
-        context: { mode: 'promptReview', type: 'offline' },
+        showPromptInput: true,
+        promptInputPlaceholder: 'Type a prompt to improve...',
+        promptInputSubmitLabel: 'Review',
+        context: { mode: 'promptReview', type: 'preview' },
       });
     } else {
       showCodingPreviewBubble({
-        title: 'Review clipboard prompt?',
+        title: 'Prompt review',
         snippetText: payload.preview || '',
         noteText: 'Runs locally via Ollama first. Never saved unless you type "save".',
-        confirmLabel: 'Review',
+        confirmLabel: 'Review clipboard',
         cancelLabel: 'Cancel',
         showConfirm: true,
+        showPromptInput: true,
+        promptInputPlaceholder: 'Type a prompt to improve...',
+        promptInputSubmitLabel: 'Review',
         context: { mode: 'promptReview', type: 'preview' },
       });
     }
