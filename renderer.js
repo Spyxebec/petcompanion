@@ -3081,11 +3081,21 @@ function drawHungerThoughtBubble(pet, context) {
   context.fillRect(bx + 4, by - 1, 2, 2);
   context.fillRect(bx + 8, by - 1, 2, 2);
 
-  // Pixel snack (amber drumstick/battery-bite icon)
+  // Pixel fish icon
   context.fillStyle = '#f59e0b';
-  context.fillRect(bx + 15, by - 4, 8, 6);
+  // Tail fin
+  context.fillRect(bx + 14, by - 4, 2, 2);
+  context.fillRect(bx + 14, by, 2, 2);
+  context.fillRect(bx + 15, by - 3, 2, 4);
+  // Body
+  context.fillRect(bx + 17, by - 4, 6, 6);
+  context.fillRect(bx + 23, by - 3, 2, 4);
+  context.fillRect(bx + 25, by - 2, 1, 2);
+  // Highlight & eye
   context.fillStyle = '#fde68a';
-  context.fillRect(bx + 23, by - 2, 3, 2);
+  context.fillRect(bx + 18, by - 3, 4, 1);
+  context.fillStyle = '#281e1b';
+  context.fillRect(bx + 22, by - 2, 1, 1);
   context.restore();
 }
 
@@ -3093,8 +3103,8 @@ function drawSnack(context) {
   if (!snackState) return;
   const s = CONFIG.snackSize;
   const bob = snackState.phase === 'ground' ? Math.sin(snackState.bobPhase) * 2 : 0;
-  const x = Math.round(snackState.x);
-  const y = Math.round(snackState.y + bob);
+  const cx = Math.round(snackState.x) + s / 2;
+  const cy = Math.round(snackState.y + bob) + s / 2;
   const alpha =
     snackState.phase === 'fading'
       ? Math.max(0, 1 - snackState.fadeElapsedMs / CONFIG.snackFadeOutMs)
@@ -3102,23 +3112,82 @@ function drawSnack(context) {
 
   context.save();
   context.globalAlpha = alpha;
-  // Pixel energy cookie / snack cube
+  context.translate(cx, cy);
+  context.lineJoin = 'round';
+  context.lineCap = 'round';
+
+  // Dorsal fin
+  context.beginPath();
+  context.moveTo(-2.5, -4);
+  context.quadraticCurveTo(-0.5, -8.5, 3, -5);
+  context.closePath();
+  context.fillStyle = '#ea580c';
+  context.strokeStyle = PALETTE.outline;
+  context.lineWidth = 1.6;
+  context.fill();
+  context.stroke();
+
+  // Forked tail fin
+  context.beginPath();
+  context.moveTo(-5, 0);
+  context.lineTo(-10.5, -5.5);
+  context.quadraticCurveTo(-8.5, 0, -10.5, 5.5);
+  context.closePath();
+  context.fillStyle = '#f97316';
+  context.fill();
+  context.stroke();
+
+  // Fish body
+  context.beginPath();
+  context.moveTo(9.5, 0);
+  context.bezierCurveTo(9, -5.2, 2.5, -6, -5.5, -1.5);
+  context.lineTo(-6, 0);
+  context.lineTo(-5.5, 1.5);
+  context.bezierCurveTo(2.5, 6, 9, 5.2, 9.5, 0);
+  context.closePath();
+  const bodyGrad = context.createLinearGradient(0, -6, 0, 6);
+  bodyGrad.addColorStop(0, '#fb923c');
+  bodyGrad.addColorStop(0.55, '#f59e0b');
+  bodyGrad.addColorStop(1, '#fde68a');
+  context.fillStyle = bodyGrad;
+  context.fill();
+  context.stroke();
+
+  // Subtle top highlight sheen
+  context.beginPath();
+  context.ellipse(1.5, -2.5, 4, 1.1, 0, 0, Math.PI * 2);
+  context.fillStyle = 'rgba(255, 255, 255, 0.45)';
+  context.fill();
+
+  // Gill curve
+  context.beginPath();
+  context.arc(4.2, 0.2, 2.8, Math.PI * 0.65, Math.PI * 1.35);
+  context.strokeStyle = '#9a3412';
+  context.lineWidth = 1.2;
+  context.stroke();
+
+  // Tiny pectoral fin
+  context.beginPath();
+  context.moveTo(0.8, 1.2);
+  context.quadraticCurveTo(-1.8, 3.2, -1.2, 5.2);
+  context.quadraticCurveTo(1.2, 4, 1.6, 1.8);
+  context.closePath();
+  context.fillStyle = '#fb923c';
+  context.strokeStyle = PALETTE.outline;
+  context.lineWidth = 1.1;
+  context.fill();
+  context.stroke();
+
+  // Eye
+  context.beginPath();
+  context.arc(5.5, -1.2, 1.35, 0, Math.PI * 2);
   context.fillStyle = PALETTE.outline;
-  drawRoundedRect(context, x - 1, y - 1, s + 2, s + 2, 4);
+  context.fill();
+  context.beginPath();
+  context.arc(5.9, -1.6, 0.45, 0, Math.PI * 2);
+  context.fillStyle = '#ffffff';
   context.fill();
 
-  context.fillStyle = '#d97706';
-  drawRoundedRect(context, x, y, s, s, 3);
-  context.fill();
-
-  context.fillStyle = '#fbbf24';
-  context.fillRect(x + 2, y + 2, s - 4, 4);
-
-  // Pixel chips
-  context.fillStyle = '#78350f';
-  context.fillRect(x + 4, y + 7, 3, 3);
-  context.fillRect(x + 11, y + 6, 3, 3);
-  context.fillRect(x + 7, y + 12, 3, 3);
   context.restore();
 }
 
