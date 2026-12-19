@@ -1,4 +1,5 @@
-// Pure Prompt Coach engine: prompts, post-processing guards, keyword routing, and library helpers.
+// Pure Prompt Coach engine: enhancer prompts, post-processing guards, anti-artifact guard,
+// keyword routing, and library helpers.
 // No fs, Electron, logging, or timers.
 
 const { stripMarkdown, capToSentenceBoundary } = require('./prompts');
@@ -6,9 +7,13 @@ const { stripMarkdown, capToSentenceBoundary } = require('./prompts');
 const DEFAULT_PROMPT_COACH_MAX_CHARS = 400;
 const WHY_MAX_CHARS = 200;
 const COMPARE_MAX_CHARS = 200;
+const ADDED_LINE_MAX_CHARS = 80;
 const MAX_PROMPT_LIBRARY_ENTRIES = 100;
 const MAX_PROMPT_TITLE_CHARS = 60;
 const DEFAULT_TITLE_PREVIEW_CHARS = 40;
+
+const ANTI_ARTIFACT_RETRY_REMINDER =
+  'rewrite the prompt, not the answer; do not output code or the artifact.';
 
 const REWRITE_MODES = Object.freeze([
   'shorter',
@@ -16,30 +21,38 @@ const REWRITE_MODES = Object.freeze([
   'more-specific',
   'add-format',
   'add-constraints',
+  'add-vibe',
   'why',
-]);
-
-const PROMPT_REVIEW_CHECKLIST = Object.freeze([
-  'role/goal clarity',
-  'context/background given',
-  'constraints and limits',
-  'output format and length',
-  'examples (few-shot) if useful',
-  'edge cases',
-  'chain-of-thought / reasoning hints',
-  'ambiguity or contradictory asks',
+  'finalize',
 ]);
 
 const PRAISE_PHRASES_RE = /\b(?:looks great|no issues|well[- ]written|already perfect|nothing to improve|no improvements needed)\b|(?<!not\s)(?<!isn['’]t\s)(?<!far from\s)\bperfect\b/i;
 
-// Matches a structural rewrite heading like "Improved version:", "3. Rewritten improved version:", "Rewrite:"
-const REWRITE_SECTION_HEADING_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+[.)]\s*)?(?:rewritten(?:\s+improved)?(?:\s+version|\s+prompt)?|improved(?:\s+version|\s+prompt)?|rewrite|suggested\s+prompt)(?:\*{1,2})?\s*:/im;
+// Matches "Improved prompt:", "Updated prompt:", "Improved version:", "Rewrite:", etc.
+const IMPROVED_HEADING_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+[.)]\s*)?(?:updated(?:\s+prompt)?|improved(?:\s+prompt|\s+version)?|rewritten(?:\s+improved)?(?:\s+prompt|\s+version)?|rewrite|suggested\s+prompt)(?:\*{1,2})?\s*:/im;
 
-// Matches optional Section 4 clarifying question heading after rewrite
-const QUESTION_SECTION_HEADING_RE = /\n\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:4[.)]\s*)?(?:optional\s*:\s*)?(?:clarifying\s+question|question)\*{0,2}\s*:/im;
+// Matches optional "Added:" line
+const ADDED_LINE_RE = /(?:^|\n)\s*(?:\*{1,2})?added(?:\*{1,2})?\s*:\s*([^\n]+)/im;
 
-// Matches a concrete issue bullet (- ..., * ..., • ..., 1. ..., Issue 1: ...)
-const ISSUE_BULLET_RE = /(?:^|\n)\s*(?:[-*•]|\d+[.)]|issue\s*\d*\s*:)\s+(?!verdict\b|top\s*3\b|rewritten\b|improved\b|rewrite\b)\S.{3,}/i;
+// Matches optional trailing clarifying question line
+const QUESTION_LINE_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:optional\s*:\s*)?(?:clarifying\s+question|question)\*{0,2}\s*:\s*([^\n]+)/im;
+
+// Matches code / artifact implementations (must NOT trigger on natural-language coding prompts)
+const ARTIFACT_PATTERNS = [
+  // C / C++ / Java / C# / Go / Rust function definition with body brace or arrow
+  /\b(?:int|float|double|void|char|bool|long|short|unsigned|const\s+\w+|string|std::\w+|auto|static|public|private|protected|func|fn)\s+[a-zA-Z_]\w*\s*\([^()\n]*\)\s*(?:\{|->)/m,
+  // JavaScript / TypeScript function declaration
+  /\bfunction\s+[a-zA-Z_]\w*\s*\([^()\n]*\)\s*\{/m,
+  // JS / TS arrow function assignment
+  /\b(?:const|let|var)\s+[a-zA-Z_]\w*\s*=\s*(?:async\s*)?(?:\([^()\n]*\)|[a-zA-Z_]\w*)\s*=>/m,
+  // Python def / class block
+  /^\s*(?:async\s+)?def\s+[a-zA-Z_]\w*\s*\([^()\n]*\)\s*:/m,
+  /^\s*class\s+[a-zA-Z_]\w*(?:\([^()\n]*\))?\s*:/m,
+  // Preprocessor / imports typical of pasted code solutions
+  /^\s*#include\s*<[^>\n]+>/m,
+  // Embedded image / SVG artifact output
+  /<svg[\s>]|<img[\s>]|data:image\//i,
+];
 
 function normalizeForComparison(text) {
   return stripMarkdown(typeof text === 'string' ? text : '', { preserveNewlines: false })
@@ -53,7 +66,6 @@ function normalizeForComparison(text) {
  */
 function longestCommonSubstringLength(a, b) {
   if (!a || !b) return 0;
-  // Cap to keep pathological inputs bounded in CPU time.
   const sa = a.length > 2000 ? a.slice(0, 2000) : a;
   const sb = b.length > 2000 ? b.slice(0, 2000) : b;
   const m = sb.length;
@@ -91,7 +103,6 @@ function stringSimilarity(a, b) {
   const sb = b.length > 1500 ? b.slice(0, 1500) : b;
   const maxLen = Math.max(sa.length, sb.length);
   if (Math.abs(sa.length - sb.length) / maxLen > 0.25) {
-    // Fast short-circuit when length alone guarantees similarity < 0.90.
     return 1 - Math.abs(sa.length - sb.length) / maxLen;
   }
   let prev = new Uint16Array(sb.length + 1);
@@ -115,43 +126,96 @@ function stringSimilarity(a, b) {
 }
 
 /**
- * Build system prompt + messages for Prompt Review mode ('promptReview').
- * The system prompt itself follows strong prompt-engineering principles:
- * clear role, ordered checklist, fixed 4-part format, length cap, and anti-patterns.
+ * Detect whether a candidate "Improved prompt" / "Updated prompt" text looks like
+ * a finished code implementation or artifact instead of an instruction/prompt.
  */
-function buildPromptReviewPrompt(petVoice = '', userPrompt = null, { expanded = false, maxChars = DEFAULT_PROMPT_COACH_MAX_CHARS } = {}) {
+function looksLikeArtifact(text) {
+  if (typeof text !== 'string') return false;
+  const raw = text.trim();
+  if (!raw) return false;
+
+  // Fenced code block that contains code-like tokens is an implementation artifact.
+  const fenceMatches = [...raw.matchAll(/```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g)];
+  for (const m of fenceMatches) {
+    const inner = (m[1] || '').trim();
+    if (/[{};]|=>|\breturn\b|\bdef\b|\bfunction\b|\bclass\b|\b#include\b/.test(inner)) {
+      return true;
+    }
+  }
+
+  for (const re of ARTIFACT_PATTERNS) {
+    if (re.test(raw)) return true;
+  }
+
+  // Fallback check: brace block with a return statement.
+  if (/\{[\s\S]*\breturn\b[\s\S]*;[\s\S]*\}/.test(raw)) {
+    return true;
+  }
+
+  return false;
+}
+
+/**
+ * Build a short, safe fallback prompt when artifact retries still fail.
+ */
+function buildFallbackPrompt(originalPrompt = '') {
+  const clean = stripMarkdown(String(originalPrompt || ''), { preserveNewlines: false })
+    .replace(/\s+/g, ' ')
+    .trim()
+    .slice(0, 180)
+    .replace(/[.?!]+$/, '');
+  const subject = clean || 'Complete the requested task';
+  return `Improved prompt: ${subject}. Specify the desired style, key constraints, audience, and expected output format clearly.\nAdded: generic clarity framing (kept it simple)`;
+}
+
+/**
+ * Build system prompt + messages for Prompt Enhancer mode ('promptReview').
+ * The system prompt is itself a clean prompt-engineering example: role, rules,
+ * output format, and anti-patterns.
+ */
+function buildPromptReviewPrompt(
+  petVoice = '',
+  userPrompt = null,
+  { expanded = false, maxChars = DEFAULT_PROMPT_COACH_MAX_CHARS, retryReminder = '' } = {},
+) {
   const voice = typeof petVoice === 'string' && petVoice.trim()
     ? petVoice.trim()
-    : 'Direct, practical, sharp companion.';
+    : 'Direct, practical, creative companion.';
+  const limit = Number(maxChars) || DEFAULT_PROMPT_COACH_MAX_CHARS;
   const capRule = expanded
-    ? 'Length cap: temporarily expanded for this single reply (still stay focused and concise).'
-    : `Length cap: strictly <= ${Number(maxChars) || DEFAULT_PROMPT_COACH_MAX_CHARS} characters total unless the user asks to "expand".`;
+    ? 'Length cap: temporarily expanded for this single reply (keep it focused and copy-pasteable).'
+    : `Length cap: keep "Improved prompt:" <= ${limit} characters total unless the user says "expand".`;
 
-  const system = [
-    `Role: You are an expert prompt-engineering coach — useful, rigorous, and concise. Companion voice: ${voice}`,
+  const lines = [
+    `Role: You improve and enrich prompts. You never answer the prompt and never output the thing the prompt asks for. You never output the artifact. Companion voice: ${voice}`,
     '',
-    'Review Checklist (evaluate EVERY item strictly in this order):',
-    '1. role/goal clarity',
-    '2. context/background given',
-    '3. constraints and limits',
-    '4. output format and length',
-    '5. examples (few-shot) if useful',
-    '6. edge cases',
-    '7. chain-of-thought / reasoning hints',
-    '8. ambiguity or contradictory asks',
-    '',
-    'Required Output Format (exact 4-part structure, plain text without markdown code fences or headings):',
-    '1. One-line verdict',
-    '2. Top 3 concrete issues (bulleted with "- "), each naming what is missing and why it matters',
-    '3. Rewritten improved version (start this line cleanly with "Improved version:")',
-    '4. Optional: one clarifying question if intent is ambiguous',
-    '',
-    'Constraints:',
+    'Rules:',
+    '- Detect the user\'s intent and subject from the prompt.',
+    '- Keep that intent; do NOT change the subject or add unrelated features.',
+    '- Add 2-4 concrete, tasteful specifics when the prompt is vague: style/vibe, setting, lighting/mood, audience, format/length, and constraints (as relevant to the subject).',
+    '- For code prompts add: language, function name, inputs/outputs, constraints, and expected format; never output the code itself.',
+    '- Do not invent requirements that contradict the user\'s ask.',
+    '- If the prompt is already detailed, tighten wording and fill only real gaps.',
+    '- Prefer enriching with sensible defaults over asking questions.',
     `- ${capRule}`,
-    '- Never echo the user prompt verbatim in your critique; quote only short fragments (<= 5 words) when pointing at an issue.',
-    '- Anti-pattern: NEVER emit empty praise ("looks great", "no issues", "perfect", "well written"). Even if checklist items pass, name 3 concrete improvements or state exactly what is missing.',
-    '- Clarification escape hatch: ONLY if user intent is genuinely too ambiguous to critique or rewrite, skip the 4-part review and ask ONE clarifying question (<= 40 words, ending with "?", zero praise).',
-  ].join('\n');
+    '',
+    'Output Format (plain text, copy-pasteable as-is, no markdown code fences):',
+    '1. Improved prompt: <the enhanced, directly usable prompt>',
+    '2. Added: <optional short summary of what you added, <= 80 chars>',
+    '3. Optional: at most one clarifying question, ONLY if the intent is truly impossible to enrich without it.',
+    '',
+    'Anti-patterns (NEVER do these):',
+    '- Never output the artifact (no image, no story, no finished answer, no code implementation or function definition).',
+    '- Never repeat the user prompt verbatim without improving it.',
+    '- Never use empty praise ("looks great", "no issues", "perfect", "well written").',
+    '- Never include rigid critique templates, grades, or multi-bullet issue lists.',
+  ];
+
+  if (typeof retryReminder === 'string' && retryReminder.trim()) {
+    lines.push('', `IMPORTANT RETRY INSTRUCTION: ${retryReminder.trim()}`);
+  }
+
+  const system = lines.join('\n');
 
   const messages = typeof userPrompt === 'string' && userPrompt.length > 0
     ? [{ role: 'user', content: userPrompt }]
@@ -161,52 +225,77 @@ function buildPromptReviewPrompt(petVoice = '', userPrompt = null, { expanded = 
 }
 
 /**
- * Build system + messages for targeted Prompt Coach follow-ups.
+ * Build system + messages for targeted Prompt Enhancer follow-ups and Turn-2 finalize.
  */
-function buildPromptRewritePrompt(petVoice = '', original = '', mode = 'more-specific', { lastImproved = '', expanded = false, extra = '' } = {}) {
+function buildPromptRewritePrompt(
+  petVoice = '',
+  original = '',
+  mode = 'more-specific',
+  { lastImproved = '', expanded = false, extra = '', answers = [], retryReminder = '' } = {},
+) {
   if (!REWRITE_MODES.includes(mode)) {
     throw new Error(`Invalid prompt rewrite mode: ${String(mode)}`);
   }
 
   const voice = typeof petVoice === 'string' && petVoice.trim()
     ? petVoice.trim()
-    : 'Direct, practical, sharp companion.';
+    : 'Direct, practical, creative companion.';
 
   const modeInstructions = {
-    'shorter': 'Make the prompt noticeably tighter and remove fluff while preserving all core intent and constraints. Apply ONLY this change and output ONLY the rewritten prompt.',
-    'add-examples': 'Add 1 or 2 concise few-shot input/output examples directly into the prompt. Apply ONLY this change and output ONLY the rewritten prompt.',
-    'more-specific': 'Replace vague words, scope, and success criteria with concrete specifics. Apply ONLY this change and output ONLY the rewritten prompt.',
-    'add-format': 'Add explicit output structure, formatting, and length bounds to the prompt. Apply ONLY this change and output ONLY the rewritten prompt.',
-    'add-constraints': 'Add explicit boundaries, exclusions, and edge-case rules to the prompt. Apply ONLY this change and output ONLY the rewritten prompt.',
-    'why': 'Explain concisely (<= 200 characters) WHY the last suggested improvements strengthen the prompt. Do NOT rewrite the prompt.',
+    'shorter': 'Make the prompt noticeably tighter and remove fluff while preserving intent and constraints. Output ONLY the improved prompt.',
+    'add-examples': 'Add 1 or 2 concise input/output examples directly into the prompt instructions. Output ONLY the improved prompt.',
+    'more-specific': 'Replace vague words, scope, and success criteria with concrete specifics. Output ONLY the improved prompt.',
+    'add-format': 'Add explicit output structure, formatting, and length bounds to the prompt. Output ONLY the improved prompt.',
+    'add-constraints': 'Add explicit boundaries, exclusions, and edge-case rules to the prompt. Output ONLY the improved prompt.',
+    'add-vibe': 'Enrich the prompt with tasteful style, mood, setting, and lighting/tone details matching the subject. Output ONLY the improved prompt.',
+    'why': `Explain concisely (<= ${WHY_MAX_CHARS} characters) WHY the last edits strengthen the prompt. Do NOT rewrite the prompt.`,
+    'finalize': 'Consolidate the original prompt and the user\'s clarifying answer(s) into ONE copy-pasteable improved prompt. Start cleanly with "Updated prompt:". Do NOT ask another question. Do NOT include any critique template.',
   };
 
   const capLine = mode === 'why'
     ? `Strictly <= ${WHY_MAX_CHARS} characters total.`
     : (expanded
-      ? 'Keep it focused and practical (length cap lifted for this single reply).'
+      ? 'Keep it focused and copy-pasteable (length cap lifted for this single reply).'
       : `Keep the output concise and strictly <= ${DEFAULT_PROMPT_COACH_MAX_CHARS} characters.`);
 
-  const system = [
-    `Role: Prompt-engineering coach applying a single targeted edit. Companion voice: ${voice}`,
+  const lines = [
+    `Role: You improve and enrich prompts. You never answer the prompt and never output the artifact or code. Companion voice: ${voice}`,
     `Task (${mode}): ${modeInstructions[mode]}`,
     'Constraints:',
     `- ${capLine}`,
+    '- Output the improved PROMPT instruction only (never code, function definitions, or the finished artifact).',
     '- Plain text only (no markdown headings or code fences).',
-    '- Do not repeat the original prompt verbatim without applying the requested change.',
-  ].join('\n');
+    '- Do not repeat the input prompt verbatim without applying the requested update.',
+  ];
 
-  const sourcePrompt = typeof original === 'string' ? original : '';
+  if (typeof retryReminder === 'string' && retryReminder.trim()) {
+    lines.push(`IMPORTANT RETRY INSTRUCTION: ${retryReminder.trim()}`);
+  }
+
+  const system = lines.join('\n');
+
+  const sourcePrompt = typeof original === 'string' ? original.trim() : '';
   const improvedCtx = typeof lastImproved === 'string' && lastImproved.trim()
     ? `\n\nLatest improved draft:\n${lastImproved.trim()}`
+    : '';
+  const answerList = Array.isArray(answers)
+    ? answers.map((a) => String(a || '').trim()).filter(Boolean)
+    : [];
+  const answersCtx = answerList.length > 0
+    ? `\n\nUser clarifying answer(s):\n${answerList.map((a) => `- ${a}`).join('\n')}`
     : '';
   const extraNote = typeof extra === 'string' && extra.trim()
     ? `\n\nAdditional user detail: ${extra.trim()}`
     : '';
 
-  const userContent = mode === 'why'
-    ? `Original prompt:\n${sourcePrompt}${improvedCtx}`
-    : `Base prompt to update:\n${lastImproved && lastImproved.trim() ? lastImproved.trim() : sourcePrompt}${extraNote}`;
+  let userContent;
+  if (mode === 'why') {
+    userContent = `Original prompt:\n${sourcePrompt}${improvedCtx}`;
+  } else if (mode === 'finalize') {
+    userContent = `Original prompt:\n${sourcePrompt}${improvedCtx}${answersCtx}${extraNote}`;
+  } else {
+    userContent = `Base prompt to update:\n${lastImproved && lastImproved.trim() ? lastImproved.trim() : sourcePrompt}${extraNote}`;
+  }
 
   return {
     system,
@@ -214,54 +303,72 @@ function buildPromptRewritePrompt(petVoice = '', original = '', mode = 'more-spe
   };
 }
 
-function splitReviewSections(rawReply) {
+/**
+ * Parse enhancer response into { improvedRaw, addedText, questionText, hasImprovedSection }.
+ */
+function parseEnhancerSections(rawReply) {
   const normalized = typeof rawReply === 'string' ? rawReply.replace(/\r\n/g, '\n') : '';
-  const headingMatch = REWRITE_SECTION_HEADING_RE.exec(normalized);
-  const fenceRe = /```[a-zA-Z0-9_-]*\n?([\s\S]*?)```/g;
-  const fenceMatch = fenceRe.exec(normalized);
+  const headingMatch = IMPROVED_HEADING_RE.exec(normalized);
+  const addedMatch = ADDED_LINE_RE.exec(normalized);
+  const qMatch = QUESTION_LINE_RE.exec(normalized);
 
-  let critiquePart = normalized;
-  let rewriteRaw = '';
-  let hasRewriteSection = false;
+  let improvedRaw = '';
+  let hasImprovedSection = false;
 
   if (headingMatch) {
-    hasRewriteSection = true;
-    critiquePart = normalized.slice(0, headingMatch.index);
-    rewriteRaw = normalized.slice(headingMatch.index + headingMatch[0].length);
-    const qMatch = QUESTION_SECTION_HEADING_RE.exec(rewriteRaw);
-    if (qMatch) {
-      rewriteRaw = rewriteRaw.slice(0, qMatch.index);
+    hasImprovedSection = true;
+    improvedRaw = normalized.slice(headingMatch.index + headingMatch[0].length);
+    // Cut at Added: or Question: line if present
+    const cutMarkers = [];
+    const relAdded = ADDED_LINE_RE.exec(improvedRaw);
+    if (relAdded) cutMarkers.push(relAdded.index);
+    const relQ = QUESTION_LINE_RE.exec(improvedRaw);
+    if (relQ) cutMarkers.push(relQ.index);
+    if (cutMarkers.length > 0) {
+      improvedRaw = improvedRaw.slice(0, Math.min(...cutMarkers));
     }
-  } else if (fenceMatch) {
-    hasRewriteSection = true;
-    critiquePart = normalized.replace(/```[a-zA-Z0-9_-]*\n?[\s\S]*?```/g, '');
-    rewriteRaw = fenceMatch[1] || '';
-  }
-
-  // Always exclude fenced code blocks and quoted > lines from critique portion before echo checks.
-  critiquePart = critiquePart
-    .replace(/```[a-zA-Z0-9_-]*\n?[\s\S]*?```/g, '')
-    .replace(/^\s*>.*$/gm, '');
-
-  const rewriteText = stripMarkdown(rewriteRaw, { preserveNewlines: true }).trim();
-  if (!rewriteText) {
-    hasRewriteSection = false;
+    // Also detect a trailing standalone question paragraph (single line ending with '?')
+    if (!qMatch) {
+      const lines = improvedRaw.trim().split('\n');
+      if (lines.length > 1) {
+        const lastLine = lines[lines.length - 1].trim();
+        if (lastLine.endsWith('?') && lastLine.split(/\s+/).length <= 35) {
+          improvedRaw = lines.slice(0, -1).join('\n');
+          return {
+            improvedRaw: improvedRaw.trim(),
+            addedText: addedMatch ? stripMarkdown(addedMatch[1], { preserveNewlines: false }).trim() : '',
+            questionText: stripMarkdown(lastLine, { preserveNewlines: false }).trim(),
+            hasImprovedSection: Boolean(improvedRaw.trim()),
+          };
+        }
+      }
+    }
+  } else {
+    improvedRaw = normalized;
+    if (addedMatch) {
+      improvedRaw = improvedRaw.replace(addedMatch[0], '');
+    }
+    if (qMatch) {
+      improvedRaw = improvedRaw.replace(qMatch[0], '');
+    }
   }
 
   return {
-    critiquePart,
-    rewriteText,
-    hasRewriteSection,
+    improvedRaw: improvedRaw.trim(),
+    addedText: addedMatch ? stripMarkdown(addedMatch[1], { preserveNewlines: false }).trim() : '',
+    questionText: qMatch ? stripMarkdown(qMatch[1], { preserveNewlines: false }).trim() : '',
+    hasImprovedSection,
   };
 }
 
 /**
- * Post-processes and enforces all Prompt Review structural, anti-praise, anti-echo, and cap guards.
+ * Post-processes and enforces Prompt Enhancer guards (anti-artifact, anti-praise,
+ * anti-echo, optional single clarifying question, and char cap).
  *
  * Returns:
- *   { ok: true, needsClarification: boolean, text, critiqueText, rewriteText }
+ *   { ok: true, needsClarification: boolean, text, rewriteText, addedText, questionText }
  * OR
- *   { ok: false, reason, retryMessage }
+ *   { ok: false, reason, retryMessage, fallbackText? }
  */
 function postProcessPromptReviewReply(replyText, originalPrompt = '', options = {}) {
   const maxChars = Math.max(80, Number(options.maxChars) || DEFAULT_PROMPT_COACH_MAX_CHARS);
@@ -272,7 +379,7 @@ function postProcessPromptReviewReply(replyText, originalPrompt = '', options = 
     return {
       ok: false,
       reason: 'empty',
-      retryMessage: 'Review came back empty — please try again.',
+      retryMessage: 'Enhancement came back empty — please try again.',
     };
   }
 
@@ -285,96 +392,131 @@ function postProcessPromptReviewReply(replyText, originalPrompt = '', options = 
     return {
       ok: false,
       reason: 'verbatim-echo',
-      retryMessage: 'Review just repeated your prompt without critiquing it — please retry.',
+      retryMessage: 'That just repeated your prompt without improving it — please retry.',
     };
   }
 
-  const { critiquePart, rewriteText, hasRewriteSection } = splitReviewSections(raw);
-  const hasIssueBullet = ISSUE_BULLET_RE.test(critiquePart);
+  const parsed = parseEnhancerSections(raw);
+  const rawCandidateForArtifactCheck = parsed.hasImprovedSection ? parsed.improvedRaw : raw;
 
-  // Clarification-only escape hatch: <= 40 words, ends with "?", no praise phrases.
+  // Anti-artifact guard (MUST check before stripping markdown fences!)
+  if (looksLikeArtifact(rawCandidateForArtifactCheck) || looksLikeArtifact(raw)) {
+    return {
+      ok: false,
+      reason: 'artifact-detected',
+      retryMessage: ANTI_ARTIFACT_RETRY_REMINDER,
+      fallbackText: buildFallbackPrompt(originalPrompt),
+    };
+  }
+
+  const cleanImproved = stripMarkdown(parsed.improvedRaw, { preserveNewlines: true })
+    .replace(/^(?:improved\s+prompt|updated\s+prompt|rewritten\s+prompt|improved\s+version|rewrite)\s*:\s*/i, '')
+    .trim();
+
+  // Check if reply is a pure single clarifying question (<= 40 words, ends with "?", no praise)
   const plainWholeSingleLine = stripMarkdown(raw, { preserveNewlines: false });
   const wholeWords = plainWholeSingleLine.split(/\s+/).filter(Boolean);
-  const isClarificationCandidate = (
-    (!hasIssueBullet || !hasRewriteSection) &&
+  if (
+    !parsed.hasImprovedSection &&
     wholeWords.length > 0 &&
     wholeWords.length <= 40 &&
     plainWholeSingleLine.endsWith('?') &&
     !PRAISE_PHRASES_RE.test(plainWholeSingleLine)
-  );
-
-  if (isClarificationCandidate) {
+  ) {
     return {
       ok: true,
       needsClarification: true,
       text: plainWholeSingleLine,
-      critiqueText: plainWholeSingleLine,
       rewriteText: '',
+      addedText: '',
+      questionText: plainWholeSingleLine,
     };
   }
 
-  // Structural guard (Correction #2): require at least one concrete issue bullet AND a rewrite/improved section.
-  if (!hasIssueBullet || !hasRewriteSection) {
-    const praiseTriggered = PRAISE_PHRASES_RE.test(plainWholeSingleLine);
-    return {
-      ok: false,
-      reason: praiseTriggered ? 'empty-praise' : 'missing-structure',
-      retryMessage: praiseTriggered
-        ? 'Review rejected: empty praise with no concrete critique or rewrite. Please retry.'
-        : 'Review lacked concrete issues and a rewrite section — please retry.',
-    };
-  }
-
-  // Empty-praise phrase guard on critique portion.
-  const normCritiqueText = stripMarkdown(critiquePart, { preserveNewlines: false });
-  if (PRAISE_PHRASES_RE.test(normCritiqueText)) {
+  // Empty-praise guard
+  if (!cleanImproved && PRAISE_PHRASES_RE.test(plainWholeSingleLine)) {
     return {
       ok: false,
       reason: 'empty-praise',
-      retryMessage: 'Review rejected: contained empty praise instead of actionable issues. Please retry.',
+      retryMessage: 'Enhancement rejected: empty praise with no improved prompt. Please retry.',
+    };
+  }
+  if (!parsed.hasImprovedSection && PRAISE_PHRASES_RE.test(plainWholeSingleLine) && wholeWords.length <= 16) {
+    return {
+      ok: false,
+      reason: 'empty-praise',
+      retryMessage: 'Enhancement rejected: empty praise with no improved prompt. Please retry.',
     };
   }
 
-  // Verbatim-echo guard (Correction #1):
-  // - Skip similarity/critique-substring thresholds for prompts < 40 chars (exact identity already checked above).
-  // - For prompts >= 40 chars: reject if critique contains >= 60% of original as contiguous substring,
-  //   OR whole reply is >= 90% identical to original prompt.
-  if (origTrimmed.length >= 40 && normOrig.length > 0) {
-    if (stringSimilarity(normWhole, normOrig) >= 0.90) {
-      return {
-        ok: false,
-        reason: 'verbatim-echo',
-        retryMessage: 'Review echoed too much of your original prompt without enough changes — please retry.',
-      };
-    }
-
-    const normCritiqueLower = normalizeForComparison(critiquePart);
-    const lcsLen = longestCommonSubstringLength(normCritiqueLower, normOrig);
-    if (lcsLen / normOrig.length >= 0.60) {
-      return {
-        ok: false,
-        reason: 'critique-echo',
-        retryMessage: 'Critique repeated too much of your prompt verbatim — please retry.',
-      };
-    }
+  const improvedText = cleanImproved || plainWholeSingleLine;
+  if (!improvedText) {
+    return {
+      ok: false,
+      reason: 'empty',
+      retryMessage: 'Enhancement came back empty — please try again.',
+    };
   }
 
-  let cleanReply = stripMarkdown(raw, { preserveNewlines: true });
-  if (!expanded) {
-    cleanReply = capToSentenceBoundary(cleanReply, maxChars);
+  // Reject if the improved prompt itself is identical to the original
+  const normImproved = normalizeForComparison(improvedText);
+  if (normOrig.length > 0 && normImproved === normOrig) {
+    return {
+      ok: false,
+      reason: 'verbatim-echo',
+      retryMessage: 'Improved prompt was identical to your original — please retry.',
+    };
+  }
+
+  // For long prompts (>= 40 chars), reject near-identical whole replies
+  if (origTrimmed.length >= 40 && normOrig.length > 0 && stringSimilarity(normImproved, normOrig) >= 0.92) {
+    return {
+      ok: false,
+      reason: 'verbatim-echo',
+      retryMessage: 'Enhancement echoed too much of your original prompt without adding detail — please retry.',
+    };
+  }
+
+  const cappedImproved = expanded
+    ? improvedText
+    : capToSentenceBoundary(improvedText, maxChars);
+
+  const outLines = [`Improved prompt: ${cappedImproved}`];
+  let addedText = parsed.addedText || '';
+  if (addedText) {
+    if (addedText.length > ADDED_LINE_MAX_CHARS) {
+      addedText = `${addedText.slice(0, ADDED_LINE_MAX_CHARS - 3).trim()}...`;
+    }
+    outLines.push(`Added: ${addedText}`);
+  }
+
+  let questionText = parsed.questionText || '';
+  let needsClarification = false;
+  if (questionText) {
+    const qWords = questionText.split(/\s+/).filter(Boolean);
+    if (qWords.length <= 40 && !PRAISE_PHRASES_RE.test(questionText)) {
+      if (!questionText.endsWith('?')) {
+        questionText = `${questionText.replace(/[.!]+$/, '')}?`;
+      }
+      outLines.push(questionText);
+      needsClarification = true;
+    } else {
+      questionText = '';
+    }
   }
 
   return {
     ok: true,
-    needsClarification: false,
-    text: cleanReply,
-    critiqueText: stripMarkdown(critiquePart, { preserveNewlines: true }),
-    rewriteText,
+    needsClarification,
+    text: outLines.join('\n'),
+    rewriteText: cappedImproved,
+    addedText,
+    questionText,
   };
 }
 
 /**
- * Post-process targeted rewrite/why follow-up replies.
+ * Post-process targeted rewrite / why / finalize follow-up replies.
  */
 function postProcessPromptRewriteReply(replyText, originalPrompt = '', mode = 'more-specific', options = {}) {
   const expanded = Boolean(options.expanded);
@@ -387,15 +529,38 @@ function postProcessPromptRewriteReply(replyText, originalPrompt = '', mode = 'm
     };
   }
 
+  // Anti-artifact guard for all prompt-producing rewrite modes (including finalize).
+  if (mode !== 'why' && looksLikeArtifact(raw)) {
+    return {
+      ok: false,
+      reason: 'artifact-detected',
+      retryMessage: ANTI_ARTIFACT_RETRY_REMINDER,
+      fallbackText: buildFallbackPrompt(originalPrompt),
+    };
+  }
+
   let clean = stripMarkdown(raw, { preserveNewlines: mode !== 'why' });
-  // Unwrap accidental "Rewrite:" / "Improved version:" prefix if the model added one on rewrite.
   if (mode !== 'why') {
-    clean = clean.replace(/^(?:improved\s+version|rewritten\s+version|rewrite)\s*:\s*/i, '').trim();
+    clean = clean
+      .replace(/^(?:updated\s+prompt|improved\s+prompt|improved\s+version|rewritten\s+version|rewritten\s+prompt|rewrite)\s*:\s*/i, '')
+      .trim();
+  }
+
+  if (mode === 'finalize') {
+    // Strip any accidental trailing clarifying question on finalize (never ask another question).
+    const qMatch = QUESTION_LINE_RE.exec(clean);
+    if (qMatch) {
+      clean = clean.slice(0, qMatch.index).trim();
+    }
+    const addedMatch = ADDED_LINE_RE.exec(clean);
+    if (addedMatch) {
+      clean = clean.replace(addedMatch[0], '').trim();
+    }
   }
 
   const normOrig = normalizeForComparison(originalPrompt);
   const normClean = normalizeForComparison(clean);
-  if (normOrig.length > 0 && normClean === normOrig) {
+  if (mode !== 'finalize' && normOrig.length > 0 && normClean === normOrig) {
     return {
       ok: false,
       reason: 'verbatim-echo',
@@ -409,10 +574,17 @@ function postProcessPromptRewriteReply(replyText, originalPrompt = '', mode = 'm
   }
 
   const cap = Number(options.maxChars) || DEFAULT_PROMPT_COACH_MAX_CHARS;
-  if (!expanded) {
-    clean = capToSentenceBoundary(clean, cap);
+  const body = expanded ? clean : capToSentenceBoundary(clean, cap);
+  if (mode === 'finalize') {
+    return {
+      ok: true,
+      mode,
+      text: `Updated prompt: ${body}`,
+      rewriteText: body,
+    };
   }
-  return { ok: true, mode, text: clean, rewriteText: clean };
+
+  return { ok: true, mode, text: body, rewriteText: body };
 }
 
 /**
@@ -424,8 +596,14 @@ function parsePromptCoachCommand(text) {
   if (!trimmed) return { type: 'empty', text: '' };
   const lower = trimmed.toLowerCase();
 
-  if (lower === 'done' || lower === 'exit') {
+  if (lower === '/clear') {
+    return { type: 'clear' };
+  }
+  if (lower === 'done' || lower === 'exit' || lower === '/exit' || lower === '/cancel') {
     return { type: 'exit' };
+  }
+  if (lower.startsWith('/')) {
+    return { type: 'unknown-command', text: trimmed };
   }
   if (lower === 'compare') {
     return { type: 'compare' };
@@ -453,6 +631,10 @@ function parsePromptCoachCommand(text) {
     ['more specific', 'more-specific'],
     ['add format', 'add-format'],
     ['add constraints', 'add-constraints'],
+    ['add-vibe', 'add-vibe'],
+    ['add vibe', 'add-vibe'],
+    ['more vibe', 'add-vibe'],
+    ['vibe', 'add-vibe'],
   ];
 
   for (const [kw, mode] of rewriteKeywords) {
@@ -585,11 +767,14 @@ module.exports = {
   DEFAULT_PROMPT_COACH_MAX_CHARS,
   WHY_MAX_CHARS,
   COMPARE_MAX_CHARS,
+  ADDED_LINE_MAX_CHARS,
   MAX_PROMPT_LIBRARY_ENTRIES,
   MAX_PROMPT_TITLE_CHARS,
+  ANTI_ARTIFACT_RETRY_REMINDER,
   REWRITE_MODES,
-  PROMPT_REVIEW_CHECKLIST,
   PRAISE_PHRASES_RE,
+  looksLikeArtifact,
+  buildFallbackPrompt,
   buildPromptReviewPrompt,
   buildPromptRewritePrompt,
   postProcessPromptReviewReply,

@@ -1915,6 +1915,8 @@ const activePromptReviewSession = {
   originalText: '',
   lastImprovedText: '',
   needsClarification: false,
+  phase: 'initial', // 'initial' | 'awaitingClarify' | 'finalized'
+  answers: [],
 };
 
 const focusRuntime = {
@@ -1948,6 +1950,8 @@ function clearPromptReviewSessionMemory() {
   activePromptReviewSession.originalText = '';
   activePromptReviewSession.lastImprovedText = '';
   activePromptReviewSession.needsClarification = false;
+  activePromptReviewSession.phase = 'initial';
+  activePromptReviewSession.answers = [];
 }
 
 function clearExplainBuffers() {
@@ -3746,6 +3750,8 @@ async function handleStreamChat(webContents, payload, externalController = null,
             lastImproved: context?._lastImproved || '',
             expanded: Boolean(context?.expanded),
             extra: context?.extra || '',
+            answers: Array.isArray(context?._answers) ? context._answers : [],
+            retryReminder: context?._retryReminder || '',
           }
         )
       : buildPromptReviewPrompt(
@@ -3754,6 +3760,7 @@ async function handleStreamChat(webContents, payload, externalController = null,
           {
             expanded: Boolean(context?.expanded),
             maxChars: codingCfg.promptCoach.maxChars,
+            retryReminder: context?._retryReminder || '',
           }
         );
     systemPrompt = built.system;
@@ -3824,14 +3831,60 @@ async function handleStreamChat(webContents, payload, externalController = null,
       expanded: Boolean(context?.expanded),
     });
 
+    const coachAction = context?.promptCoachAction || 'review';
+
+    // Anti-artifact guard: retry ONCE with explicit reminder; if still failing, return safe fallback.
+    if (mode === 'promptReview' && !processed.ok && processed.reason === 'artifact-detected') {
+      if (!context?._artifactRetried) {
+        enqueueLlmRequest(webContents, {
+          requestId,
+          context: {
+            ...context,
+            _artifactRetried: true,
+            _retryReminder: processed.text,
+          },
+        });
+        return;
+      }
+      if (processed.fallbackText) {
+        const fb = processed.fallbackText;
+        activePromptReviewSession.lastImprovedText = fb;
+        activePromptReviewSession.needsClarification = false;
+        activePromptReviewSession.phase = 'finalized';
+        webContents.send('llm:done', {
+          requestId,
+          aborted: false,
+          mode,
+          promptCoachAction: coachAction,
+          postProcessed: true,
+          finalText: fb,
+          rewriteText: fb,
+          rejected: false,
+          reason: 'artifact-fallback',
+          needsClarification: false,
+          hasRewrite: true,
+          keptSimple: true,
+        });
+        return;
+      }
+    }
+
     if (mode === 'promptReview' && processed.ok) {
       if (processed.rewriteText) {
         activePromptReviewSession.lastImprovedText = processed.rewriteText;
       }
       activePromptReviewSession.needsClarification = Boolean(processed.needsClarification);
-      if ((context?.promptCoachAction || 'review') === 'review' && !processed.needsClarification) {
-        focusRuntime.promptReviewsToday += 1;
-        upsertTodayJournalDerived(null, null);
+      if (coachAction === 'finalize') {
+        activePromptReviewSession.phase = 'finalized';
+        activePromptReviewSession.needsClarification = false;
+      } else if (coachAction === 'review') {
+        if (processed.needsClarification && activePromptReviewSession.phase === 'initial') {
+          activePromptReviewSession.phase = 'awaitingClarify';
+        } else if (!processed.needsClarification) {
+          activePromptReviewSession.phase = 'finalized';
+          focusRuntime.promptReviewsToday += 1;
+          upsertTodayJournalDerived(null, null);
+        }
       }
     }
 
@@ -3847,8 +3900,10 @@ async function handleStreamChat(webContents, payload, externalController = null,
       requestId,
       aborted: false,
       mode,
+      promptCoachAction: coachAction,
       postProcessed: true,
       finalText: processed.text,
+      rewriteText: processed.rewriteText || '',
       rejected: !processed.ok,
       reason: processed.reason || null,
       needsClarification: Boolean(processed.needsClarification),
@@ -5689,7 +5744,10 @@ function registerIpcHandlers() {
       .replace(/\s+/g, ' ')
       .trim()
       .slice(0, 200);
+    activePromptReviewSession.lastImprovedText = '';
     activePromptReviewSession.needsClarification = false;
+    activePromptReviewSession.phase = 'initial';
+    activePromptReviewSession.answers = [];
 
     const reqId = typeof requestId === 'string' && requestId.trim()
       ? requestId.trim()
@@ -5732,9 +5790,22 @@ function registerIpcHandlers() {
       ? lastImproved.trim().slice(0, 8000)
       : activePromptReviewSession.lastImprovedText;
 
+    if (cmd.type === 'clear') {
+      clearPromptReviewSessionMemory();
+      return { ok: true, action: 'clear', message: 'Cleared prompt review.' };
+    }
+
     if (cmd.type === 'exit') {
       clearPromptReviewSessionMemory();
       return { ok: true, action: 'exit' };
+    }
+
+    if (cmd.type === 'unknown-command') {
+      return {
+        ok: false,
+        action: 'unknown-command',
+        error: 'Unknown command. Try /clear or re-open prompt review.',
+      };
     }
 
     if (cmd.type === 'expand') {
@@ -5786,21 +5857,49 @@ function registerIpcHandlers() {
       : `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
 
     if (cmd.type === 'clarification') {
+      const effectivePhase = payload.phase || activePromptReviewSession.phase;
+      if (effectivePhase === 'awaitingClarify' || activePromptReviewSession.needsClarification) {
+        const nextAnswers = Array.isArray(payload.answers) && payload.answers.length > 0
+          ? payload.answers.slice(-5).map((a) => String(a || '').slice(0, 1000))
+          : [...activePromptReviewSession.answers, cmd.text.slice(0, 1000)];
+        activePromptReviewSession.answers = nextAnswers;
+        activePromptReviewSession.phase = 'finalized';
+        activePromptReviewSession.needsClarification = false;
+        enqueueLlmRequest(_event.sender, {
+          requestId: reqId,
+          context: {
+            ...buildSafePetCtx(petContext),
+            requestType: 'user',
+            mode: 'promptReview',
+            promptCoachAction: 'finalize',
+            expanded: Boolean(expanded),
+            cloudConfirmed: Boolean(cloudConfirmed),
+            _rawPrompt: basePrompt,
+            _lastImproved: latestRewrite,
+            _answers: nextAnswers,
+          },
+        });
+        return { ok: true, action: 'finalize', requestId: reqId };
+      }
+
       const combined = `${basePrompt}\n\nAdditional user clarification: ${cmd.text}`;
       activePromptReviewSession.originalText = combined.slice(0, 8000);
+      activePromptReviewSession.phase = 'finalized';
       enqueueLlmRequest(_event.sender, {
         requestId: reqId,
         context: {
           ...buildSafePetCtx(petContext),
           requestType: 'user',
           mode: 'promptReview',
-          promptCoachAction: 'review',
+          promptCoachAction: 'finalize',
           expanded: Boolean(expanded),
           cloudConfirmed: Boolean(cloudConfirmed),
-          _rawPrompt: activePromptReviewSession.originalText,
+          _rawPrompt: basePrompt,
+          _lastImproved: latestRewrite,
+          _answers: [cmd.text.slice(0, 1000)],
         },
       });
-      return { ok: true, action: 'review', requestId: reqId };
+      return { ok: true, action: 'finalize', requestId: reqId };
     }
 
     // rewrite or why

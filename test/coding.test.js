@@ -20,9 +20,11 @@ const {
   postProcessJournalReply,
 } = require('../coding/prompts');
 const {
-  PROMPT_REVIEW_CHECKLIST,
   REWRITE_MODES,
   MAX_PROMPT_LIBRARY_ENTRIES,
+  ANTI_ARTIFACT_RETRY_REMINDER,
+  looksLikeArtifact,
+  buildFallbackPrompt,
   buildPromptReviewPrompt,
   buildPromptRewritePrompt,
   postProcessPromptReviewReply,
@@ -236,91 +238,135 @@ test('prompts: buildJournalPrompt uses derived-only keys and excludes titles/URL
 });
 
 // ---------------------------------------------------------------------------
-// 4. promptCoach (system prompt, checklist, echo guard, praise guard, routing, library)
+// 4. promptCoach (enhancer prompt, anti-artifact guard, Turn-2 finalize, routing, library)
 // ---------------------------------------------------------------------------
-test('promptCoach: system prompt lists all 8 checklist items in order, 4-part format, cap, no-echo, no-praise', () => {
+test('promptCoach: system prompt defines enhancer role, format, max-one question, no Top 3 issues default', () => {
   const { system } = buildPromptReviewPrompt('Sharp partner');
-  let lastIndex = -1;
-  for (const item of PROMPT_REVIEW_CHECKLIST) {
-    const idx = system.toLowerCase().indexOf(item.toLowerCase());
-    assert.ok(idx > lastIndex, `Checklist item missing or out of order: ${item}`);
-    lastIndex = idx;
-  }
-  assert.match(system, /One-line verdict/i);
-  assert.match(system, /Top 3 concrete issues/i);
-  assert.match(system, /Rewritten improved version/i);
-  assert.match(system, /clarifying question/i);
+  assert.match(system, /never output the artifact/i);
+  assert.match(system, /Improved prompt:/i);
+  assert.match(system, /Added:/i);
+  assert.match(system, /at most one clarifying question/i);
   assert.match(system, /400/);
-  assert.match(system, /Never echo/i);
+  assert.match(system, /never output the code itself/i);
   assert.match(system, /empty praise/i);
+  assert.equal(/top 3 issues/i.test(system), false);
+  assert.equal(/\bverdict\b/i.test(system), false);
 });
 
-test('promptCoach: echo guard passes a rewrite keeping 85% of original prompt, rejects >=60% critique echo', () => {
-  const original =
-    'Write a Python script that parses a CSV file of customer orders and computes regional sales totals with missing value checks.';
-
-  // Good review: short critique, rewrite preserves ~85%+ of original prompt phrasing
-  const goodReview = [
-    'Verdict: Clear task, needs role, output format, and error rules.',
-    '- Missing role: specify Python data engineer.',
-    '- No format: state JSON or CSV output.',
-    'Improved version:',
-    'Act as a Python data engineer. Write a Python script that parses a CSV file of customer orders and computes regional sales totals with missing value checks, outputting valid JSON.',
+test('promptCoach: "make me a cat" fixture returns enriched prompt without template/code/loop', () => {
+  const original = 'make me a cat';
+  const rawModelReply = [
+    'Improved prompt: Create a cozy, storybook-style illustration of a fluffy cat curled up on a windowsill at golden hour, warm soft light, gentle shadows, clean composition, high detail.',
+    'Added: style, setting, lighting, composition',
   ].join('\n');
 
-  const okRes = postProcessPromptReviewReply(goodReview, original, { maxChars: 400 });
-  assert.equal(okRes.ok, true, `Expected good rewrite keeping 85% to pass, got: ${JSON.stringify(okRes)}`);
+  const res = postProcessPromptReviewReply(rawModelReply, original, { maxChars: 400 });
+  assert.equal(res.ok, true);
+  assert.equal(res.needsClarification, false);
+  assert.match(res.text, /^Improved prompt:/);
+  assert.match(res.text, /cat/i);
+  assert.match(res.text, /cozy|storybook|golden hour/i);
+  assert.match(res.text, /Added:/);
+  assert.equal(/top 3 issues/i.test(res.text), false);
+  assert.equal(looksLikeArtifact(res.rewriteText), false);
+});
+
+test('promptCoach: Turn-2 finalize incorporates clarifying answer and outputs Updated prompt without looping', () => {
+  const original = 'make me a cat';
+  const turn1Raw = [
+    'Improved prompt: Create a detailed illustration of a cat sitting calmly in soft natural light.',
+    'Added: lighting and calm mood',
+    'Question: What vibe or style would you like (e.g. fluffy watercolor, realistic photo, pixel art)?',
+  ].join('\n');
+
+  const turn1 = postProcessPromptReviewReply(turn1Raw, original, { maxChars: 400 });
+  assert.equal(turn1.ok, true);
+  assert.equal(turn1.needsClarification, true);
+  assert.match(turn1.questionText, /\?$/);
+
+  const builtFinalize = buildPromptRewritePrompt('Calm cat', original, 'finalize', {
+    lastImproved: turn1.rewriteText,
+    answers: ['fluffy and cozy'],
+  });
+  assert.match(builtFinalize.system, /Updated prompt:/i);
+  assert.match(builtFinalize.system, /Do NOT ask another question/i);
+  assert.match(builtFinalize.messages[0].content, /fluffy and cozy/i);
+
+  const turn2Raw = 'Updated prompt: Create a cozy, storybook-style illustration of a fluffy cat curled up by a sunny window in soft golden light, gentle shadows, high detail.\nQuestion: Should it have a collar?';
+  const turn2 = postProcessPromptRewriteReply(turn2Raw, original, 'finalize', { maxChars: 400 });
+  assert.equal(turn2.ok, true);
+  assert.match(turn2.text, /^Updated prompt:/);
+  assert.match(turn2.text, /cat/i);
+  assert.match(turn2.text, /fluffy/i);
+  assert.match(turn2.text, /cozy/i);
+  assert.equal(/Question:/i.test(turn2.text), false);
+  assert.equal(/top 3 issues/i.test(turn2.text), false);
+});
+
+test('promptCoach: anti-artifact guard rejects code/function definitions, allows natural-language code prompts, provides fallback', () => {
+  const cppSnippet = 'Improved prompt:\n```cpp\nfloat sub(float a, float b) {\n  return a - b;\n}\n```';
+  const rejected = postProcessPromptReviewReply(cppSnippet, 'write me a function');
+  assert.equal(rejected.ok, false);
+  assert.equal(rejected.reason, 'artifact-detected');
+  assert.equal(rejected.retryMessage, ANTI_ARTIFACT_RETRY_REMINDER);
+  assert.match(rejected.fallbackText, /kept it simple/i);
+
+  const pySnippet = 'def sub(a, b):\n    return a - b';
+  assert.equal(looksLikeArtifact(pySnippet), true);
+  const jsSnippet = 'function sub(a, b) { return a - b; }';
+  assert.equal(looksLikeArtifact(jsSnippet), true);
+  const svgSnippet = '<svg viewBox="0 0 10 10"><circle cx="5" cy="5" r="4"/></svg>';
+  assert.equal(looksLikeArtifact(svgSnippet), true);
+
+  // Natural-language coding prompt MUST pass (no false positive!)
+  const goodCodePrompt = 'Write a C++ function named sub that takes two float parameters a and b and returns a - b. Include brief inline comments and handle standard IEEE 754 floats.';
+  assert.equal(looksLikeArtifact(goodCodePrompt), false);
+
+  const finalizedCodePrompt = postProcessPromptRewriteReply(
+    `Updated prompt: ${goodCodePrompt}`,
+    'write me a function',
+    'finalize',
+  );
+  assert.equal(finalizedCodePrompt.ok, true);
+  assert.match(finalizedCodePrompt.text, /^Updated prompt:/);
+
+  // Fallback helper keeps it simple and restates original ask
+  const fb = buildFallbackPrompt('write me a function');
+  assert.match(fb, /write me a function/i);
+  assert.match(fb, /kept it simple/i);
+
+  // Cloud gate router forwards fallbackText cleanly
+  const gated = postProcessCodingReply({
+    mode: 'promptReview',
+    rawText: cppSnippet,
+    originalText: 'write me a function',
+    promptCoachAction: 'review',
+  });
+  assert.equal(gated.ok, false);
+  assert.equal(gated.reason, 'artifact-detected');
+  assert.match(gated.fallbackText, /kept it simple/i);
+});
+
+test('promptCoach: echo guard, empty-praise guard, clarification-only, cap + expand honored', () => {
+  const original = 'Write a Python script that parses a CSV file of customer orders and computes regional sales totals with missing value checks.';
+
+  const goodEnhance = [
+    'Improved prompt: Write a Python 3.11 script using pandas that parses a CSV file of customer orders, validates missing values by logging row indices, and outputs regional sales totals as formatted JSON.',
+    'Added: Python version, error handling, JSON output format',
+  ].join('\n');
+  const okRes = postProcessPromptReviewReply(goodEnhance, original, { maxChars: 400 });
+  assert.equal(okRes.ok, true);
   assert.equal(okRes.needsClarification, false);
 
-  // Bad review: critique portion quotes >= 60% of original prompt verbatim
-  const echoCritique = [
-    'Verdict: Needs tighter constraints.',
-    `- Confusing wording: "${original.slice(0, Math.ceil(original.length * 0.72))}" lacks output format.`,
-    'Improved version:',
-    'Parse customer order CSV into regional JSON totals.',
-  ].join('\n');
+  // Exact identity rejected
+  assert.equal(postProcessPromptReviewReply(original, original).reason, 'verbatim-echo');
 
-  const badRes = postProcessPromptReviewReply(echoCritique, original, { maxChars: 400 });
-  assert.equal(badRes.ok, false);
-  assert.equal(badRes.reason, 'critique-echo');
-
-  // Very short prompt (<40 chars) exempt except exact identity
-  const shortOrig = 'Summarize this meeting note.';
-  const exactRes = postProcessPromptReviewReply(shortOrig, shortOrig);
-  assert.equal(exactRes.ok, false);
-  assert.equal(exactRes.reason, 'verbatim-echo');
-
-  const shortGood = [
-    'Verdict: Too brief, missing format and audience.',
-    '- Missing audience: specify who reads it.',
-    'Improved version:',
-    'Summarize this meeting note in 3 bullets.',
-  ].join('\n');
-  assert.equal(postProcessPromptReviewReply(shortGood, shortOrig).ok, true);
-});
-
-test('promptCoach: empty-praise rejected, missing-structure rejected, clarification-only accepted, cap + expand honored', () => {
-  const original = 'Generate weekly engineering status notes from git commits with clear blockers.';
-
-  // Praise-only rejected
+  // Empty praise rejected
   const praiseOnly = postProcessPromptReviewReply('Looks great! Well written, no issues, perfect prompt.', original);
   assert.equal(praiseOnly.ok, false);
   assert.equal(praiseOnly.reason, 'empty-praise');
 
-  // Praise inside critique + rewrite ALSO rejected
-  const praiseWithRewrite = postProcessPromptReviewReply(
-    'Verdict: Looks great.\n- No issues found.\nImproved version:\nGenerate status notes.',
-    original,
-  );
-  assert.equal(praiseWithRewrite.ok, false);
-  assert.equal(praiseWithRewrite.reason, 'empty-praise');
-
-  // Praise ending with "?" is still rejected (not treated as clarification)
-  const praiseQuestion = postProcessPromptReviewReply('Looks great! Ready to run it?', original);
-  assert.equal(praiseQuestion.ok, false);
-  assert.equal(praiseQuestion.reason, 'empty-praise');
-
-  // Clarification-only <=40 words ending in "?" without praise ACCEPTED
+  // Clarification-only <=40 words ending in "?" without praise accepted
   const clarify = postProcessPromptReviewReply(
     'Who is the intended audience for these status notes, and should internal ticket IDs be included?',
     original,
@@ -328,34 +374,30 @@ test('promptCoach: empty-praise rejected, missing-structure rejected, clarificat
   assert.equal(clarify.ok, true);
   assert.equal(clarify.needsClarification, true);
 
-  // Over-long clarification > 40 words without structure rejected
-  const tooLongClarify = `${Array.from({ length: 45 }, () => 'word').join(' ')}?`;
-  assert.equal(postProcessPromptReviewReply(tooLongClarify, original).ok, false);
-
   // 400-char cap vs expanded
-  const longValid = [
-    'Verdict: Good core ask, missing schema and examples.',
-    '- Missing output schema: define sections clearly.',
-    '- Missing edge cases: specify how empty weeks look.',
-    'Improved version:',
-    `Act as an engineering manager summarizing git commits. Group into Shipped, In Progress, and Blockers. ${'Add concrete detail. '.repeat(22)}`,
-  ].join('\n');
-
+  const longValid = `Improved prompt: Create a weekly engineering status summary from git commits grouped into Shipped, In Progress, and Blockers. ${'Add concrete detail. '.repeat(22)}`;
   const capped = postProcessPromptReviewReply(longValid, original, { maxChars: 400, expanded: false });
   assert.equal(capped.ok, true);
-  assert.ok(capped.text.length <= 400);
+  assert.ok(capped.rewriteText.length <= 400);
 
   const expanded = postProcessPromptReviewReply(longValid, original, { maxChars: 400, expanded: true });
   assert.equal(expanded.ok, true);
-  assert.ok(expanded.text.length > 400);
+  assert.ok(expanded.rewriteText.length > 400);
 });
 
-test('promptCoach: follow-up keyword routing covers all 10 commands + rewrite prompt modes + why/compare', () => {
+test('promptCoach: command routing covers /clear, /exit, unknown slash, follow-ups, add-vibe, finalize, why, compare', () => {
+  assert.deepEqual(parsePromptCoachCommand('/clear'), { type: 'clear' });
+  assert.deepEqual(parsePromptCoachCommand('/exit'), { type: 'exit' });
+  assert.deepEqual(parsePromptCoachCommand('/cancel'), { type: 'exit' });
+  assert.deepEqual(parsePromptCoachCommand('done'), { type: 'exit' });
+  assert.equal(parsePromptCoachCommand('/wat').type, 'unknown-command');
   assert.equal(parsePromptCoachCommand('shorter').mode, 'shorter');
   assert.equal(parsePromptCoachCommand('ADD EXAMPLES').mode, 'add-examples');
   assert.equal(parsePromptCoachCommand('More Specific please').mode, 'more-specific');
   assert.equal(parsePromptCoachCommand('add format').mode, 'add-format');
   assert.equal(parsePromptCoachCommand('add constraints').mode, 'add-constraints');
+  assert.equal(parsePromptCoachCommand('add-vibe').mode, 'add-vibe');
+  assert.equal(parsePromptCoachCommand('add vibe cozy').mode, 'add-vibe');
   assert.equal(parsePromptCoachCommand('why').type, 'why');
   assert.equal(parsePromptCoachCommand('expand').type, 'expand');
   assert.equal(parsePromptCoachCommand('compare').type, 'compare');
@@ -363,7 +405,6 @@ test('promptCoach: follow-up keyword routing covers all 10 commands + rewrite pr
   const saveAs = parsePromptCoachCommand(`save as ${'X'.repeat(80)}`);
   assert.equal(saveAs.type, 'save');
   assert.equal(saveAs.title.length, 60);
-  assert.equal(parsePromptCoachCommand('done').type, 'exit');
 
   for (const mode of REWRITE_MODES) {
     const built = buildPromptRewritePrompt('Calm cat', 'Summarize logs.', mode);

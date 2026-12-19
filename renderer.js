@@ -406,6 +406,21 @@ const promptLibraryModal = document.getElementById('prompt-library-modal');
 let chatMode = 'chat'; // 'chat' | 'duck' | 'explain' | 'promptReview'
 let ephemeralDuckHistory = [];
 let promptCoachExpandedNext = false;
+let promptReviewSession = {
+  phase: 'initial', // 'initial' | 'awaitingClarify' | 'finalized'
+  originalPrompt: '',
+  answers: [],
+  lastImproved: '',
+};
+
+function resetPromptReviewSession() {
+  promptReviewSession = {
+    phase: 'initial',
+    originalPrompt: '',
+    answers: [],
+    lastImproved: '',
+  };
+}
 let duckAhaUntil = 0;
 let codingSettingsOpen = false;
 let journalPanelOpen = false;
@@ -2267,6 +2282,24 @@ async function handleChatSubmit(userText) {
 
   // Rubber Duck mode turns (never persisted to pet.recentMessages)
   if (chatMode === 'duck') {
+    const lowerDuck = trimmed.toLowerCase();
+    if (lowerDuck === '/clear') {
+      ephemeralDuckHistory = [];
+      await window.petAPI?.stopDuck?.({ solved: false });
+      chatMode = 'chat';
+      updateChatHeaderModeUI();
+      renderChatHistoryForPet(pet);
+      appendMessageElement('pet', 'Cleared duck session.');
+      return;
+    }
+    if (lowerDuck === '/exit' || lowerDuck === '/cancel' || lowerDuck === 'done') {
+      exitSpecialChatMode();
+      return;
+    }
+    if (lowerDuck.startsWith('/')) {
+      appendMessageElement('pet', 'Unknown command. Try /clear or /exit.');
+      return;
+    }
     if (/^(?:solved|got it)[.!]?$/i.test(trimmed)) {
       appendMessageElement('user', trimmed);
       await window.petAPI?.stopDuck?.({ solved: true });
@@ -2302,6 +2335,25 @@ async function handleChatSubmit(userText) {
 
   // Prompt Review mode follow-up commands (never persisted to recentMessages; save only via explicit "save")
   if (chatMode === 'promptReview') {
+    const lowerPr = trimmed.toLowerCase();
+    if (lowerPr === '/clear') {
+      resetPromptReviewSession();
+      promptCoachExpandedNext = false;
+      window.petAPI?.cancelCodingPreview?.('promptReview');
+      chatMode = 'chat';
+      updateChatHeaderModeUI();
+      renderChatHistoryForPet(pet);
+      appendMessageElement('pet', 'Cleared prompt review.');
+      return;
+    }
+    if (lowerPr === '/exit' || lowerPr === '/cancel' || lowerPr === 'done') {
+      exitSpecialChatMode();
+      return;
+    }
+    if (lowerPr.startsWith('/')) {
+      appendMessageElement('pet', 'Unknown command. Try /clear or re-open prompt review.');
+      return;
+    }
     await handlePromptReviewFollowupInput(trimmed);
     return;
   }
@@ -5595,10 +5647,10 @@ function updateChatHeaderModeUI() {
     chatInput.maxLength = 2000;
     chatInput.placeholder = 'Talk through the bug ("solved" exits, "just tell me" solves)...';
   } else if (chatMode === 'promptReview') {
-    chatTitleEl.textContent = 'Prompt review (Esc or "done")';
+    chatTitleEl.textContent = 'Prompt enhancer (Esc or "done")';
     chatModeExitBtn?.classList.add('visible');
     chatInput.maxLength = 4000;
-    chatInput.placeholder = 'shorter · add examples · more specific · why · save · compare · expand · done';
+    chatInput.placeholder = 'shorter · add examples · add vibe · more specific · why · save · compare · expand · done';
   } else if (chatMode === 'explain') {
     chatTitleEl.textContent = 'Explain snippet (Esc to exit)';
     chatModeExitBtn?.classList.add('visible');
@@ -5619,6 +5671,9 @@ function exitSpecialChatMode() {
     ephemeralDuckHistory = [];
   } else if (chatMode === 'promptReview' || chatMode === 'explain') {
     window.petAPI?.cancelCodingPreview?.(chatMode);
+    if (chatMode === 'promptReview') {
+      resetPromptReviewSession();
+    }
   }
   promptCoachExpandedNext = false;
   chatMode = 'chat';
@@ -5735,6 +5790,18 @@ window.petAI?.onDone?.((data) => {
   const text = typeof data.finalText === 'string' && data.finalText.trim()
     ? data.finalText.trim()
     : 'Done.';
+  if (kind === 'promptReview' && !data.rejected) {
+    if (typeof data.rewriteText === 'string' && data.rewriteText.trim()) {
+      promptReviewSession.lastImproved = data.rewriteText.trim();
+    }
+    if (data.promptCoachAction === 'finalize') {
+      promptReviewSession.phase = 'finalized';
+    } else if (data.needsClarification && promptReviewSession.phase === 'initial') {
+      promptReviewSession.phase = 'awaitingClarify';
+    } else if (data.promptCoachAction === 'review' && !data.needsClarification) {
+      promptReviewSession.phase = 'finalized';
+    }
+  }
   appendMessageElement('pet', text);
   if (data.rejected) {
     window.AudioManager?.play('error');
@@ -5829,8 +5896,10 @@ codingPreviewConfirmBtn?.addEventListener('click', async () => {
     if (!chatOpen) await openChat(pet);
     updateChatHeaderModeUI();
     if (!cloudConfirmed && !ctx.retryFollowupKeyword) {
+      resetPromptReviewSession();
+      promptReviewSession.originalPrompt = typeof ctx.draftText === 'string' ? ctx.draftText : '';
       chatMessagesEl.replaceChildren();
-      appendNonPersistedSystemNote('Reviewing prompt draft...');
+      appendNonPersistedSystemNote('Enhancing prompt draft...');
     }
     startWaitingForMainCodingRequest(reqId, 'promptReview');
 
@@ -5891,8 +5960,10 @@ async function beginPromptReviewDraftFlow(draftText) {
   }
   chatMode = 'promptReview';
   updateChatHeaderModeUI();
+  resetPromptReviewSession();
+  promptReviewSession.originalPrompt = draftText;
   chatMessagesEl.replaceChildren();
-  appendNonPersistedSystemNote(`Reviewing draft: ${res.preview}${draftText.length > 80 ? '...' : ''}`);
+  appendNonPersistedSystemNote(`Enhancing draft: ${res.preview}${draftText.length > 80 ? '...' : ''}`);
 
   const expandedFlag = promptCoachExpandedNext;
   promptCoachExpandedNext = false;
@@ -5913,15 +5984,38 @@ async function handlePromptReviewFollowupInput(trimmed) {
   const reqId = `pcf-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
   const expandedFlag = promptCoachExpandedNext;
 
-  const res = await window.petAPI.promptCoachFollowup(trimmed, null, null, {
-    requestId: reqId,
-    expanded: expandedFlag,
-    cloudConfirmed: false,
-    petContext: getSafePetCtxForCoding(),
-  });
+  const isClarifyAnswer = promptReviewSession.phase === 'awaitingClarify'
+    && !/^(?:shorter|add examples|more specific|add format|add constraints|add[- ]vibe|more vibe|vibe|why|compare|expand|save|done|exit)\b/i.test(trimmed);
+  const nextAnswers = isClarifyAnswer
+    ? [...promptReviewSession.answers, trimmed].slice(-5)
+    : promptReviewSession.answers.slice();
+
+  const res = await window.petAPI.promptCoachFollowup(
+    trimmed,
+    promptReviewSession.originalPrompt || null,
+    promptReviewSession.lastImproved || null,
+    {
+      requestId: reqId,
+      expanded: expandedFlag,
+      cloudConfirmed: false,
+      phase: promptReviewSession.phase,
+      answers: nextAnswers,
+      petContext: getSafePetCtxForCoding(),
+    },
+  );
 
   if (!res) {
     appendMessageElement('pet', 'Prompt coach is unavailable.');
+    return;
+  }
+  if (res.action === 'clear') {
+    resetPromptReviewSession();
+    promptCoachExpandedNext = false;
+    chatMode = 'chat';
+    updateChatHeaderModeUI();
+    const pet = getActiveChatPet();
+    if (pet) renderChatHistoryForPet(pet);
+    appendMessageElement('pet', res.message || 'Cleared prompt review.');
     return;
   }
   if (res.action === 'exit') {
@@ -5950,7 +6044,12 @@ async function handlePromptReviewFollowupInput(trimmed) {
     return;
   }
 
-  // LLM rewrite / why / clarification request queued
+  if (isClarifyAnswer || res.action === 'finalize') {
+    promptReviewSession.answers = nextAnswers;
+    promptReviewSession.phase = 'finalized';
+  }
+
+  // LLM rewrite / why / finalize request queued
   promptCoachExpandedNext = false;
   pendingPreviewContext = { retryFollowupKeyword: trimmed };
   startWaitingForMainCodingRequest(res.requestId || reqId, 'promptReview');

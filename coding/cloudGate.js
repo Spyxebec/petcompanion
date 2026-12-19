@@ -155,6 +155,7 @@ function postProcessCodingReply({
           ok: false,
           reason: rw.reason,
           text: rw.retryMessage,
+          fallbackText: rw.fallbackText || null,
         };
       }
       return {
@@ -171,13 +172,15 @@ function postProcessCodingReply({
         ok: false,
         reason: res.reason,
         text: res.retryMessage,
+        fallbackText: res.fallbackText || null,
       };
     }
     return {
       ok: true,
       needsClarification: res.needsClarification,
       text: res.text,
-      critiqueText: res.critiqueText,
+      addedText: res.addedText || '',
+      questionText: res.questionText || '',
       rewriteText: res.rewriteText,
     };
   }
