@@ -4418,6 +4418,14 @@ function buildTrayMenu(contextPetId = null) {
 
   return Menu.buildFromTemplate([
     {
+      label: 'Quit',
+      click: () => {
+        isQuitting = true;
+        app.quit();
+      },
+    },
+    { type: 'separator' },
+    {
       label: `Talk to ${activePet?.name || 'Cybercat'}`,
       click: () => {
         showWindowFromTray({ focus: true });
@@ -4720,14 +4728,6 @@ function buildTrayMenu(contextPetId = null) {
         } catch (err) {
           console.error('[Diagnostics] Export failed:', err?.message || err);
         }
-      },
-    },
-    { type: 'separator' },
-    {
-      label: 'Quit',
-      click: () => {
-        isQuitting = true;
-        app.quit();
       },
     },
   ]);
