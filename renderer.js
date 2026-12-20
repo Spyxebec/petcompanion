@@ -380,14 +380,6 @@ const gameOverlay = document.getElementById('game-overlay');
 const gameOverlayTitle = document.getElementById('game-overlay-title');
 const gameOverlaySub = document.getElementById('game-overlay-sub');
 const gameStartBtn = document.getElementById('game-start-btn');
-const adoptModal = document.getElementById('adopt-modal');
-const adoptCloseBtn = document.getElementById('adopt-close');
-const adoptForm = document.getElementById('adopt-form');
-const adoptNameInput = document.getElementById('adopt-name-input');
-const adoptSwatchesEl = document.getElementById('adopt-swatches');
-const adoptSeedsEl = document.getElementById('adopt-seeds');
-const adoptCancelBtn = document.getElementById('adopt-cancel-btn');
-
 // Coding Helper DOM elements & UI state
 const focusRingEl = document.getElementById('focus-ring');
 const focusRingTrackEl = document.getElementById('focus-ring-track');
@@ -450,12 +442,6 @@ let pendingPreviewContext = null;
 function anyCodingModalOpen() {
   return codingSettingsOpen || journalPanelOpen || promptLibraryOpen;
 }
-
-let adoptModalState = {
-  open: false,
-  baseHue: 32,
-  seed: 'curious',
-};
 
 const PROACTIVE_FALLBACK_LINES = {
   'return-from-away': [
@@ -944,7 +930,9 @@ function getOneWordStateLabel(pet) {
 function updateStatHeader() {
   const pet = getActiveChatPet();
   if (!pet) return;
-  chatTitleEl.textContent = `Talking to: ${pet.name}`;
+  if (chatMode === 'chat') {
+    chatTitleEl.textContent = `Talking to: ${pet.name}`;
+  }
   if (chatSwapBtn) {
     chatSwapBtn.classList.toggle('visible', runtimePets.length > 1);
   }
@@ -1148,7 +1136,6 @@ function updateMouseCapture() {
   const nextCapture = Boolean(
     chatOpen ||
       miniGame.open ||
-      adoptModalState.open ||
       codingSettingsOpen ||
       journalPanelOpen ||
       promptLibraryOpen ||
@@ -1359,15 +1346,67 @@ function positionProactiveBubble({ force = false } = {}) {
   });
 }
 
-function createMessageElement(role, text) {
+function createMessageElement(role, text, opts = {}) {
   const msgEl = document.createElement('div');
   msgEl.className = `chat-msg ${role}`;
-  msgEl.textContent = text;
+  const bodyEl = document.createElement('div');
+  bodyEl.textContent = text;
+  msgEl.appendChild(bodyEl);
+
+  if (role === 'pet' && typeof opts.copyText === 'string' && opts.copyText.trim()) {
+    const copyValue = opts.copyText.trim();
+    const footer = document.createElement('div');
+    footer.className = 'chat-msg-footer';
+    const copyBtn = document.createElement('button');
+    copyBtn.type = 'button';
+    copyBtn.className = 'chat-copy-btn';
+    copyBtn.textContent = 'Copy';
+    copyBtn.setAttribute('aria-label', 'Copy improved prompt');
+    let resetTimer = null;
+    copyBtn.addEventListener('click', async (event) => {
+      event.stopPropagation();
+      let copied = false;
+      try {
+        if (window.petAPI?.copyText) {
+          const res = await window.petAPI.copyText(copyValue);
+          copied = Boolean(res?.ok);
+        }
+      } catch {
+        // Fallback below
+      }
+      if (!copied && navigator.clipboard?.writeText) {
+        try {
+          await navigator.clipboard.writeText(copyValue);
+          copied = true;
+        } catch {
+          copied = false;
+        }
+      }
+      if (copied) {
+        window.AudioManager?.play('blip', { gainScale: 0.55 });
+        copyBtn.textContent = 'Copied!';
+        copyBtn.classList.add('copied');
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          copyBtn.textContent = 'Copy';
+          copyBtn.classList.remove('copied');
+        }, 1400);
+      } else {
+        copyBtn.textContent = 'Failed';
+        clearTimeout(resetTimer);
+        resetTimer = setTimeout(() => {
+          copyBtn.textContent = 'Copy';
+        }, 1400);
+      }
+    });
+    footer.appendChild(copyBtn);
+    msgEl.appendChild(footer);
+  }
   return msgEl;
 }
 
-function appendMessageElement(role, text) {
-  const msgEl = createMessageElement(role, text);
+function appendMessageElement(role, text, opts = {}) {
+  const msgEl = createMessageElement(role, text, opts);
   chatMessagesEl.appendChild(msgEl);
   chatMessagesEl.scrollTop = chatMessagesEl.scrollHeight;
   if (chatOpen) {
@@ -1634,7 +1673,7 @@ function dismissBanterBubble({ immediate = false } = {}) {
 }
 
 function showBanterReplyBubble({ petId, text, durationMs = CONFIG.banterAutoDismissMs }) {
-  if (!banterBubble || isWindowHidden || miniGame.open || adoptModalState.open || chatOpen) return;
+  if (!banterBubble || isWindowHidden || miniGame.open || chatOpen) return;
   dismissBanterBubble({ immediate: true });
   activeBanterBubble = {
     petId,
@@ -1804,7 +1843,7 @@ function showProactiveBubble({
   autoDismissMs = CONFIG.proactiveAutoDismissMs,
   soundName = 'proactive',
 }) {
-  if (isWindowHidden || miniGame.open || adoptModalState.open) return;
+  if (isWindowHidden || miniGame.open) return;
   if (isProactive && petSettings.proactiveEnabled === false) return;
 
   const targetPet = getPetRuntimeById(petId) || getActiveChatPet();
@@ -1863,7 +1902,7 @@ const BANTER_FALLBACK_LINES = [
 
 async function triggerBanterSequence(banterEvent) {
   if (!banterEvent || runtimePets.length < 2) return null;
-  if (isWindowHidden || miniGame.open || adoptModalState.open || chatOpen) return null;
+  if (isWindowHidden || miniGame.open || chatOpen) return null;
 
   const initiator = getPetRuntimeById(banterEvent.initiatorId) || runtimePets[0];
   const responder = getPetRuntimeById(banterEvent.responderId) || runtimePets[1];
@@ -1902,7 +1941,7 @@ async function triggerBanterSequence(banterEvent) {
   }
   if (!line1) line1 = fallbackPair[0].slice(0, CONFIG.banterMaxChars);
 
-  if (gen !== banterSequenceGen || isWindowHidden || miniGame.open || adoptModalState.open || chatOpen) {
+  if (gen !== banterSequenceGen || isWindowHidden || miniGame.open || chatOpen) {
     return null;
   }
 
@@ -1945,7 +1984,7 @@ async function triggerBanterSequence(banterEvent) {
     await sleep(remainingStagger);
   }
 
-  if (gen !== banterSequenceGen || isWindowHidden || miniGame.open || adoptModalState.open || chatOpen) {
+  if (gen !== banterSequenceGen || isWindowHidden || miniGame.open || chatOpen) {
     return null;
   }
 
@@ -3820,7 +3859,7 @@ function updateMutualAttention(dtMs) {
     if (b.current === 'idle' || b.current === 'look') {
       b.facing = dx >= 0 ? -1 : 1;
     }
-    if (bothCalm && !chatOpen && !miniGame.open && !adoptModalState.open && !activeDrag) {
+    if (bothCalm && !chatOpen && !miniGame.open && !activeDrag) {
       mutualProximityMs += dtMs;
     }
   } else {
@@ -3951,7 +3990,7 @@ function flushPendingPointerEvent() {
   const event = pendingPointerEvent;
   if (!event) return;
   pendingPointerEvent = null;
-  if (miniGame.open || adoptModalState.open) return;
+  if (miniGame.open) return;
 
   const point = getCanvasPoint(event);
   lastCursor = point;
@@ -4712,12 +4751,12 @@ function finalizeGestureOnMouseUp(triggerClick = true) {
 // Listen on document so drag/petting continues smoothly even if cursor temporarily outruns the moving window.
 // Throttled to one sample per rAF; coalesced events preserve smooth petting stroke reversals.
 document.addEventListener('pointermove', (event) => {
-  if (miniGame.open || adoptModalState.open || anyCodingModalOpen()) return;
+  if (miniGame.open || anyCodingModalOpen()) return;
   pendingPointerEvent = event;
 });
 
 document.addEventListener('mouseup', () => {
-  if (miniGame.open || adoptModalState.open || anyCodingModalOpen()) return;
+  if (miniGame.open || anyCodingModalOpen()) return;
   finalizeGestureOnMouseUp(true);
 });
 
@@ -4726,7 +4765,7 @@ document.addEventListener('mouseleave', () => {
   lastCursor = null;
   proactiveHover = false;
   snackHover = false;
-  if (!chatOpen && !miniGame.open && !adoptModalState.open && !anyCodingModalOpen() && !previewBubbleOpen) {
+  if (!chatOpen && !miniGame.open && !anyCodingModalOpen() && !previewBubbleOpen) {
     setHoverState(null);
     updateMouseCapture();
   } else {
@@ -4742,7 +4781,7 @@ window.addEventListener('blur', () => {
   lastCursor = null;
   proactiveHover = false;
   snackHover = false;
-  if (!chatOpen && !miniGame.open && !adoptModalState.open && !anyCodingModalOpen() && !previewBubbleOpen) {
+  if (!chatOpen && !miniGame.open && !anyCodingModalOpen() && !previewBubbleOpen) {
     setHoverState(null);
     updateMouseCapture();
   } else {
@@ -4769,12 +4808,6 @@ document.addEventListener('mousedown', (event) => {
     if (!codingPreviewBubble?.contains(event.target)) cancelCodingPreviewUi();
     return;
   }
-  if (adoptModalState.open) {
-    if (!adoptModal.contains(event.target)) {
-      closeAdoptModal();
-    }
-    return;
-  }
   if (miniGame.open) {
     if (!gameModal.contains(event.target)) {
       closeMiniGame();
@@ -4787,7 +4820,7 @@ document.addEventListener('mousedown', (event) => {
 });
 
 canvas.addEventListener('pointerdown', (event) => {
-  if (event.button !== 0 || miniGame.open || adoptModalState.open) return;
+  if (event.button !== 0 || miniGame.open) return;
   const point = getCanvasPoint(event);
   if (isPointOverSnack(point.x, point.y) || isPointOverPet(point.x, point.y)) {
     try {
@@ -4799,7 +4832,7 @@ canvas.addEventListener('pointerdown', (event) => {
 });
 
 canvas.addEventListener('mousedown', (event) => {
-  if (event.button !== 0 || miniGame.open || adoptModalState.open) return;
+  if (event.button !== 0 || miniGame.open) return;
 
   const point = getCanvasPoint(event);
   if (activeDrag === null && isPointOverSnack(point.x, point.y)) {
@@ -4963,11 +4996,6 @@ window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && codingSettingsOpen) {
     event.preventDefault();
     closeCodingSettingsModal();
-    return;
-  }
-  if (event.key === 'Escape' && adoptModalState.open) {
-    event.preventDefault();
-    closeAdoptModal();
     return;
   }
   if (event.key === 'Escape' && miniGame.open) {
@@ -5174,97 +5202,8 @@ window.petAPI.onState(({ state, elapsedMs, isReset, visibleBounds: nextBounds, t
   updateStatHeader();
 });
 
-async function openAdoptModal() {
-  if (runtimePets.length >= 2 || adoptModalState.open) return;
-  if (chatOpen) {
-    await closeChat();
-  }
-  if (miniGame.open) {
-    await closeMiniGame();
-  }
-  queuedProactiveEvent = null;
-  dismissProactiveBubble({ outcomeDismissed: false, immediate: true });
-
-  adoptModalState.open = true;
-  adoptNameInput.value = 'Rivet';
-  uiTransitionUntil = performance.now() + 260;
-  adoptModal.classList.add('open');
-  window.petAPI.setMouseCapture(true);
-  await window.petAPI.setChatMode(true);
-  if (!adoptModalState.open) return;
-  adoptNameInput.focus({ preventScroll: true });
-  adoptNameInput.select();
-}
-
-async function closeAdoptModal() {
-  if (!adoptModalState.open) return;
-  adoptModalState.open = false;
-  uiTransitionUntil = performance.now() + 200;
-  adoptModal.classList.remove('open');
-  updateMouseCapture();
-  await window.petAPI.setChatMode(false);
-}
-
-for (const evtName of ['mousedown', 'mouseup', 'click']) {
-  adoptModal.addEventListener(evtName, (event) => {
-    event.stopPropagation();
-  });
-}
-
-adoptCloseBtn.addEventListener('click', () => {
-  closeAdoptModal();
-});
-
-adoptCancelBtn.addEventListener('click', () => {
-  closeAdoptModal();
-});
-
-adoptSwatchesEl.addEventListener('click', (event) => {
-  const btn = event.target.closest?.('.adopt-swatch');
-  if (!btn) return;
-  adoptModalState.baseHue = Number(btn.dataset.hue) || 32;
-  for (const el of adoptSwatchesEl.querySelectorAll('.adopt-swatch')) {
-    el.classList.toggle('selected', el === btn);
-  }
-});
-
-adoptSeedsEl.addEventListener('click', (event) => {
-  const btn = event.target.closest?.('.adopt-seed-btn');
-  if (!btn) return;
-  adoptModalState.seed = btn.dataset.seed || 'curious';
-  for (const el of adoptSeedsEl.querySelectorAll('.adopt-seed-btn')) {
-    el.classList.toggle('selected', el === btn);
-  }
-});
-
-adoptForm.addEventListener('submit', async (event) => {
-  event.preventDefault();
-  if (!adoptModalState.open) return;
-  const name = adoptNameInput.value.trim() || 'Rivet';
-  const res = await window.petAPI.adoptPet({
-    name,
-    baseHue: adoptModalState.baseHue,
-    seed: adoptModalState.seed,
-  });
-  await closeAdoptModal();
-  if (res?.ok && res.state) {
-    hydratePetsFromState(res.state, { elapsedMs: 0, isReset: false });
-    resizeCanvas();
-    const adopted = getPetRuntimeById(res.pet?.id);
-    if (adopted) {
-      syncStateToMain(adopted);
-      showTransientThought(`Hi! I'm ${adopted.name}.`, 'adopt', adopted);
-    }
-    window.AudioManager?.play('reply');
-  }
-});
-
-window.petAPI.onOpenAdopt(() => {
-  openAdoptModal();
-});
-
 window.petAPI.onOpenChat((petId) => {
-  if (miniGame.open || adoptModalState.open) return;
+  if (miniGame.open) return;
   openChat(getPetRuntimeById(petId) || getActiveChatPet());
 });
 
@@ -5343,9 +5282,6 @@ window.petAPI.onVisibility((visible) => {
     document.body.classList.remove('pet-hover');
     dismissProactiveBubble({ outcomeDismissed: false, immediate: true });
     dismissBanterBubble({ immediate: true });
-    if (adoptModalState.open) {
-      closeAdoptModal();
-    }
     if (miniGame.open) {
       closeMiniGame();
     }
@@ -5509,7 +5445,7 @@ function dismissActivityBubble({ immediate = false } = {}) {
 }
 
 function showActivityCommentBubble(payload) {
-  if (!payload || !payload.text || !activityBubble || isWindowHidden || miniGame.open || adoptModalState.open || chatOpen) {
+  if (!payload || !payload.text || !activityBubble || isWindowHidden || miniGame.open || chatOpen) {
     return;
   }
   dismissActivityBubble({ immediate: true });
@@ -5704,7 +5640,7 @@ function hideCodingPreviewBubble() {
   pendingPreviewContext = null;
   if (previewBubbleTookFocus) {
     previewBubbleTookFocus = false;
-    if (!chatOpen && !adoptModalState.open && !miniGame.open && !anyCodingModalOpen()) {
+    if (!chatOpen && !miniGame.open && !anyCodingModalOpen()) {
       window.petAPI?.setChatMode?.(false);
     }
   }
@@ -5867,7 +5803,11 @@ window.petAI?.onDone?.((data) => {
       promptReviewSession.phase = 'finalized';
     }
   }
-  appendMessageElement('pet', text);
+  const copyText =
+    kind === 'promptReview' && !data.rejected && typeof data.rewriteText === 'string' && data.rewriteText.trim()
+      ? data.rewriteText.trim()
+      : '';
+  appendMessageElement('pet', text, copyText ? { copyText } : undefined);
   if (data.rejected) {
     window.AudioManager?.play('error');
   } else if (kind === 'explain' || kind === 'promptReview') {

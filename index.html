@@ -290,6 +290,37 @@
       color: #fff6ea;
     }
 
+    .chat-msg-footer {
+      display: flex;
+      justify-content: flex-end;
+      margin-top: 6px;
+    }
+
+    .chat-copy-btn {
+      appearance: none;
+      border: 1px solid rgba(255, 224, 178, 0.28);
+      background: rgba(255, 240, 220, 0.08);
+      color: #f3c892;
+      border-radius: 999px;
+      padding: 2px 9px;
+      font-size: 10.5px;
+      font-weight: 600;
+      cursor: pointer;
+      transition: background 140ms ease, border-color 140ms ease, color 140ms ease;
+    }
+
+    .chat-copy-btn:hover {
+      background: rgba(255, 207, 143, 0.2);
+      border-color: rgba(255, 207, 143, 0.55);
+      color: #fff6ea;
+    }
+
+    .chat-copy-btn.copied {
+      background: rgba(217, 161, 108, 0.3);
+      border-color: #f3c892;
+      color: #fff6ea;
+    }
+
     .chat-typing {
       display: none;
       align-self: flex-start;
@@ -1353,40 +1384,6 @@
         <button id="game-start-btn" class="game-btn" type="button">Start</button>
       </div>
     </div>
-  </div>
-
-  <div id="adopt-modal" class="adopt-modal" role="dialog" aria-label="Adopt another robot">
-    <div class="adopt-header">
-      <span>Adopt another robot</span>
-      <button id="adopt-close" class="game-close" type="button" aria-label="Close adopt modal">×</button>
-    </div>
-    <form id="adopt-form" style="display:flex;flex-direction:column;gap:10px;">
-      <label class="adopt-field">
-        <span>Name</span>
-        <input id="adopt-name-input" class="adopt-input" type="text" value="Rivet" maxlength="20" autocomplete="off">
-      </label>
-      <div class="adopt-field">
-        <span>Accent color</span>
-        <div id="adopt-swatches" class="adopt-swatches">
-          <button type="button" class="adopt-swatch selected" data-hue="32" style="background:hsl(32, 85%, 56%)" aria-label="Amber"></button>
-          <button type="button" class="adopt-swatch" data-hue="145" style="background:hsl(145, 75%, 50%)" aria-label="Emerald"></button>
-          <button type="button" class="adopt-swatch" data-hue="265" style="background:hsl(265, 80%, 66%)" aria-label="Violet"></button>
-          <button type="button" class="adopt-swatch" data-hue="338" style="background:hsl(338, 82%, 62%)" aria-label="Rose"></button>
-        </div>
-      </div>
-      <div class="adopt-field">
-        <span>Starting personality</span>
-        <div id="adopt-seeds" class="adopt-seeds">
-          <button type="button" class="adopt-seed-btn selected" data-seed="curious">Curious</button>
-          <button type="button" class="adopt-seed-btn" data-seed="grumpy">Grumpy</button>
-          <button type="button" class="adopt-seed-btn" data-seed="chill">Chill</button>
-        </div>
-      </div>
-      <div class="adopt-actions">
-        <button id="adopt-cancel-btn" class="adopt-cancel" type="button">Cancel</button>
-        <button id="adopt-confirm-btn" class="game-btn" type="submit">Adopt</button>
-      </div>
-    </form>
   </div>
 
   <div id="coding-preview-bubble" class="coding-preview-bubble" role="dialog" aria-label="Coding preview">

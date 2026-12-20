@@ -5,6 +5,7 @@ contextBridge.exposeInMainWorld('petAPI', {
     ipcRenderer.send('pet:set-mouse-capture', Boolean(capture));
   },
   setChatMode: (open) => ipcRenderer.invoke('pet:set-chat-mode', Boolean(open)),
+  copyText: (text) => ipcRenderer.invoke('pet:copy-text', typeof text === 'string' ? text : ''),
   showContextMenu: (petId) => ipcRenderer.send('pet:show-context-menu', petId),
   dragStart: (coords) => ipcRenderer.send('pet:drag-start', coords),
   dragMove: (coords) => ipcRenderer.send('pet:drag-move', coords),
@@ -20,12 +21,6 @@ contextBridge.exposeInMainWorld('petAPI', {
     ipcRenderer.on('pet:open-chat', listener);
     return () => ipcRenderer.removeListener('pet:open-chat', listener);
   },
-  onOpenAdopt: (callback) => {
-    const listener = () => callback();
-    ipcRenderer.on('pet:open-adopt', listener);
-    return () => ipcRenderer.removeListener('pet:open-adopt', listener);
-  },
-  adoptPet: (payload) => ipcRenderer.invoke('pet:adopt', payload),
   onSpawnSnack: (callback) => {
     const listener = () => callback();
     ipcRenderer.on('pet:spawn-snack', listener);

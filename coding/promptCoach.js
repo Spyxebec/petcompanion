@@ -31,11 +31,11 @@ const PRAISE_PHRASES_RE = /\b(?:looks great|no issues|well[- ]written|already pe
 // Matches "Improved prompt:", "Updated prompt:", "Improved version:", "Rewrite:", etc.
 const IMPROVED_HEADING_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+[.)]\s*)?(?:updated(?:\s+prompt)?|improved(?:\s+prompt|\s+version)?|rewritten(?:\s+improved)?(?:\s+prompt|\s+version)?|rewrite|suggested\s+prompt)(?:\*{1,2})?\s*:/im;
 
-// Matches optional "Added:" line
-const ADDED_LINE_RE = /(?:^|\n)\s*(?:\*{1,2})?added(?:\*{1,2})?\s*:\s*([^\n]+)/im;
+// Matches optional "Added:" / "2. Added:" line
+const ADDED_LINE_RE = /(?:^|\n)\s*(?:\*{1,2})?(?:\d+[.)]\s*)?added(?:\*{1,2})?\s*:\s*([^\n]+)/im;
 
-// Matches optional trailing clarifying question line
-const QUESTION_LINE_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:optional\s*:\s*)?(?:clarifying\s+question|question)\*{0,2}\s*:\s*([^\n]+)/im;
+// Matches optional trailing clarifying question line (including "3. Optional: ...")
+const QUESTION_LINE_RE = /(?:^|\n)\s*(?:#{1,6}\s*)?(?:\*{1,2})?(?:\d+[.)]\s*)?(?:optional(?:\s+(?:clarifying\s+)?question)?|clarifying\s+question|question)\*{0,2}\s*:\s*([^\n]+)/im;
 
 // Matches code / artifact implementations (must NOT trigger on natural-language coding prompts)
 const ARTIFACT_PATTERNS = [

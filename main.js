@@ -4283,8 +4283,48 @@ function loadTrayIcon() {
   return createFallbackTrayIcon();
 }
 
+let lastChatModeFocusAt = 0;
+
+function popupMenuWithDismiss(menu, { fromTray = false } = {}) {
+  if (!menu) return;
+  if (!mainWindow || mainWindow.isDestroyed()) {
+    if (fromTray && tray) tray.popUpContextMenu(menu);
+    return;
+  }
+  const shouldUseWindowPopup = !fromTray || mainWindow.isVisible();
+  if (!shouldUseWindowPopup) {
+    tray.popUpContextMenu(menu);
+    return;
+  }
+  const wasFocusable = mainWindow.isFocusable();
+  if (!wasFocusable) {
+    mainWindow.setFocusable(true);
+  }
+  if (!mainWindow.isFocused()) {
+    mainWindow.focus();
+  }
+  menu.popup({
+    window: mainWindow,
+    callback: () => {
+      setTimeout(() => {
+        if (
+          !wasFocusable &&
+          !mainWindow.isDestroyed() &&
+          Date.now() - lastChatModeFocusAt > 300
+        ) {
+          mainWindow.blur();
+          mainWindow.setFocusable(false);
+        }
+      }, 80);
+    },
+  });
+}
+
 function showWindowFromTray({ focus = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
+  if (focus) {
+    lastChatModeFocusAt = Date.now();
+  }
   if (focus && !mainWindow.isFocusable()) {
     mainWindow.setFocusable(true);
   }
@@ -4431,19 +4471,6 @@ function buildTrayMenu(contextPetId = null) {
         showWindowFromTray({ focus: true });
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pet:open-chat', activePet?.id);
-        }
-      },
-    },
-    {
-      label:
-        (persistedState?.pets?.length || 1) >= 2
-          ? 'Adopt another robot (max 2)'
-          : 'Adopt another robot',
-      enabled: (persistedState?.pets?.length || 1) < 2,
-      click: () => {
-        showWindowFromTray({ focus: true });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:open-adopt');
         }
       },
     },
@@ -4744,7 +4771,8 @@ function createTray() {
 
   tray.on('right-click', () => {
     // Rebuild on open so Launch at startup & Hide/Show never desync
-    tray.popUpContextMenu(buildTrayMenu());
+    // Focus-backed menu.popup ensures clicking anywhere else on Windows dismisses it immediately
+    popupMenuWithDismiss(buildTrayMenu(), { fromTray: true });
   });
 
   return tray;
@@ -4931,13 +4959,20 @@ function registerIpcHandlers() {
 
   ipcMain.on('pet:show-context-menu', (_event, targetPetId) => {
     if (!mainWindow || mainWindow.isDestroyed()) return;
-    buildTrayMenu(typeof targetPetId === 'string' ? targetPetId : null).popup({ window: mainWindow });
+    popupMenuWithDismiss(buildTrayMenu(typeof targetPetId === 'string' ? targetPetId : null), { fromTray: false });
+  });
+
+  ipcMain.handle('pet:copy-text', (_event, text) => {
+    if (typeof text !== 'string' || !text.trim()) return { ok: false };
+    clipboard.writeText(text);
+    return { ok: true };
   });
 
   ipcMain.handle('pet:set-chat-mode', (_event, open) => {
     if (!mainWindow || mainWindow.isDestroyed()) return null;
 
     if (open) {
+      lastChatModeFocusAt = Date.now();
       if (!mainWindow.isFocusable()) {
         mainWindow.setFocusable(true);
       }
@@ -5218,60 +5253,6 @@ function registerIpcHandlers() {
       mainWindow.webContents.send('pet:awareness', payload);
     }
     return { ok: true, mode: res.mode, ...payload };
-  });
-
-  ipcMain.handle('pet:adopt', (_event, { name, baseHue, seed } = {}) => {
-    if (!persistedState) return { ok: false, error: 'State not ready.' };
-    if (persistedState.pets.length >= 2) {
-      return { ok: false, error: 'Maximum of 2 pets already adopted.' };
-    }
-
-    const now = Date.now();
-    const cleanName =
-      typeof name === 'string' && name.trim() ? name.trim().slice(0, 20) : 'Rivet';
-    const cleanHue = Number.isFinite(Number(baseHue))
-      ? ((Math.round(Number(baseHue)) % 360) + 360) % 360
-      : 32;
-    const validSeeds = ['curious', 'grumpy', 'chill'];
-    const cleanSeed = validSeeds.includes(String(seed || '').toLowerCase())
-      ? String(seed).toLowerCase()
-      : 'curious';
-
-    const seededTraits = createDefaultTraits();
-    seededTraits[cleanSeed] = 55;
-
-    const newPet = createDefaultPet({
-      id: generatePetId(),
-      name: cleanName,
-      baseHue: cleanHue,
-      traits: seededTraits,
-      position: null,
-      proactive: {
-        firstRunAt: now,
-        lastProactiveAt: null,
-        lastByEventId: {},
-        hourlyTimestamps: [],
-        dayKey: getLocalDateKey(now),
-        countToday: 0,
-        dismissedRecent: [],
-        backoffUntil: null,
-      },
-    }, now);
-
-    persistedState.pets.push(newPet);
-    prevHungerByPetId.set(newPet.id, newPet.stats.hunger);
-    flushSaveSync();
-
-    if (mainWindow && !mainWindow.isDestroyed()) {
-      mainWindow.webContents.send('pet:state', {
-        state: persistedState,
-        elapsedMs: 0,
-        isReset: false,
-      });
-    }
-
-    console.log(`[Pets] Adopted ${newPet.name} (${newPet.id}, hue=${newPet.baseHue}, seed=${cleanSeed})`);
-    return { ok: true, pet: newPet, state: persistedState };
   });
 
   ipcMain.handle('pet:get-proactive-status', (_event, dndState = {}) =>
