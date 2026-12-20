@@ -124,12 +124,20 @@ const {
   formatDerivedJournalFallback,
 } = require('./coding/journal');
 const {
+  sanitizeCommandLibrary,
+  addCommand,
+  updateCommand,
+  removeCommand,
+  searchCommands,
+} = require('./coding/commandPad');
+const {
   createDefaultCodingSettings,
   sanitizeCodingSettings,
   sanitizePromptLibrary,
   validateCodingSettingsPatch,
   applyCodingSettingsPatch,
   validatePromptCoachSettingsPatch,
+  validateCommandPadSettingsPatch,
 } = require('./coding/state-v10');
 const { syncCodingShortcuts } = require('./coding/hotkeys');
 const {
@@ -678,6 +686,7 @@ function createDefaultState(now = Date.now()) {
     banter: createDefaultGlobalProactive(),
     activityAwareness: createDefaultActivityAwareness(),
     promptLibrary: [],
+    commandLibrary: [],
     pets: [firstPet],
     retiredPets: [],
   };
@@ -848,6 +857,7 @@ function sanitizeState(raw, now = Date.now()) {
     banter: normalizeGlobalProactive(raw.banter, now),
     activityAwareness: sanitizeActivityAwareness(raw.activityAwareness),
     promptLibrary: sanitizePromptLibrary(raw.promptLibrary),
+    commandLibrary: sanitizeCommandLibrary(raw.commandLibrary),
     pets,
     retiredPets,
   };
@@ -2256,8 +2266,13 @@ function refreshCodingShortcuts() {
     },
     promptLibrary: () => {
       if (!mainWindow || mainWindow.isDestroyed()) return;
-      showWindowFromTray({ focus: false });
+      showWindowFromTray({ focus: true });
       mainWindow.webContents.send('coding:hotkey', { action: 'promptLibrary' });
+    },
+    commandPad: () => {
+      if (!mainWindow || mainWindow.isDestroyed()) return;
+      showWindowFromTray({ focus: true });
+      mainWindow.webContents.send('coding:hotkey', { action: 'commandPad' });
     },
   });
   codingRegisteredShortcuts = res.registered;
@@ -4697,6 +4712,19 @@ function buildTrayMenu(contextPetId = null) {
             }
           },
         },
+        {
+          label: 'Command pad...',
+          enabled: Boolean(
+            persistedState?.settings?.coding?.enabled === true &&
+            persistedState?.settings?.coding?.commandPad?.enabled === true
+          ),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'commandPad');
+            }
+          },
+        },
       ],
     },
     {
@@ -5972,6 +6000,147 @@ function registerIpcHandlers() {
     persistedState.promptLibrary = res.library;
     flushSaveSync();
     return { ok: true, removed: true };
+  });
+
+  ipcMain.handle('coding:get-command-pad-settings', () => {
+    const codingCfg = getCodingSettings();
+    return {
+      ok: true,
+      settings: codingCfg.commandPad,
+      codingEnabled: codingCfg.enabled,
+      hotkeyStatus: codingHotkeyStatuses.commandPad || null,
+    };
+  });
+
+  ipcMain.handle('coding:set-command-pad-settings', (_event, patch) => {
+    const check = validateCommandPadSettingsPatch(patch);
+    if (!check.ok) {
+      return { ok: false, error: check.error };
+    }
+    const res = applyCodingSettingsPatchRuntime({ commandPad: check.value });
+    if (!res?.ok) return res || { ok: false, error: 'Failed to update commandPad settings.' };
+    return {
+      ok: true,
+      settings: res.settings.commandPad,
+      hotkeyStatus: res.hotkeyStatuses?.commandPad || null,
+    };
+  });
+
+  ipcMain.handle('coding:list-commands', (_event, query) => {
+    if (query !== undefined && query !== null && typeof query !== 'string') {
+      return { ok: false, error: 'Search query must be a string.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
+    return {
+      ok: true,
+      items: searchCommands(lib, query || ''),
+      total: lib.length,
+    };
+  });
+
+  ipcMain.handle('coding:save-command', (_event, entryPayload) => {
+    if (!persistedState || !entryPayload || typeof entryPayload !== 'object' || Array.isArray(entryPayload)) {
+      return { ok: false, error: 'Invalid command payload.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState.commandLibrary);
+    const res = addCommand(lib, entryPayload, Date.now());
+    if (!res.ok) {
+      return { ok: false, error: res.message };
+    }
+    persistedState.commandLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, entry: res.entry };
+  });
+
+  ipcMain.handle('coding:update-command', (_event, payload) => {
+    if (!persistedState || !payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid update command payload.' };
+    }
+    const unknownTop = Object.keys(payload).filter((k) => !['id', 'patch'].includes(k));
+    if (unknownTop.length > 0) {
+      return { ok: false, error: `Unknown keys in updateCommand: ${unknownTop.join(', ')}` };
+    }
+    if (typeof payload.id !== 'string' || !payload.id.trim()) {
+      return { ok: false, error: 'Valid command id is required.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState.commandLibrary);
+    const res = updateCommand(lib, payload.id.trim(), payload.patch, Date.now());
+    if (!res.ok) {
+      return { ok: false, error: res.message };
+    }
+    persistedState.commandLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, entry: res.entry };
+  });
+
+  ipcMain.handle('coding:delete-command', (_event, id) => {
+    if (typeof id !== 'string' || !id.trim()) {
+      return { ok: false, error: 'Valid command id is required.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
+    const res = removeCommand(lib, id.trim());
+    if (!res.removed) {
+      return { ok: false, error: 'Command entry not found.' };
+    }
+    persistedState.commandLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, removed: true };
+  });
+
+  ipcMain.handle('coding:open-command-palette', (_event, query) => {
+    if (query !== undefined && query !== null && typeof query !== 'string') {
+      return { ok: false, error: 'Query must be a string.' };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.commandPad.enabled) {
+      return { ok: false, error: 'Command pad is disabled in Coding helper settings.' };
+    }
+    showWindowFromTray({ focus: true });
+    if (mainWindow && !mainWindow.isDestroyed()) {
+      mainWindow.webContents.send('coding:open-panel', 'commandPad', { query: query || '' });
+    }
+    return { ok: true };
+  });
+
+  // Explicitly routes a saved command through the existing Explain path & cloud gate.
+  ipcMain.handle('coding:explain-command', (_event, payload) => {
+    if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+      return { ok: false, error: 'Invalid explainCommand payload.' };
+    }
+    const unknownKeys = Object.keys(payload).filter(
+      (k) => !['command', 'cloudConfirmed', 'requestId', 'petContext'].includes(k),
+    );
+    if (unknownKeys.length > 0) {
+      return { ok: false, error: `Unknown keys in explainCommand: ${unknownKeys.join(', ')}` };
+    }
+    const codingCfg = getCodingSettings();
+    if (!codingCfg.enabled || !codingCfg.commandPad.enabled) {
+      return { ok: false, error: 'Command pad is disabled in Coding helper settings.' };
+    }
+    const rawCmd = typeof payload.command === 'string' ? payload.command.trim().slice(0, 2000) : '';
+    if (!rawCmd) {
+      return { ok: false, error: 'Command text is required.' };
+    }
+    const isCloudRetry = Boolean(payload.cloudConfirmed);
+    if (!isCloudRetry && codingCfg.explainClipboard.allowCloudFallback) {
+      pendingExplainCloudSnippet = rawCmd;
+    } else if (isCloudRetry) {
+      pendingExplainCloudSnippet = null;
+    }
+    const reqId = typeof payload.requestId === 'string' && payload.requestId.trim()
+      ? payload.requestId.trim()
+      : `exp-cmd-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    enqueueLlmRequest(_event.sender, {
+      requestId: reqId,
+      context: {
+        ...buildSafePetCtx(payload.petContext),
+        requestType: 'user',
+        mode: 'explain',
+        cloudConfirmed: isCloudRetry,
+        _rawSnippet: rawCmd,
+      },
+    });
+    return { ok: true, requestId: reqId };
   });
 
   ipcMain.handle('coding:get-last-decision', () => ({

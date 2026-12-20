@@ -43,6 +43,12 @@ const FEATURE_HOTKEY_SPECS = Object.freeze([
     getHotkey: (coding) => coding.promptCoach?.libraryHotkey,
     isEnabled: (coding) => Boolean(coding.promptCoach?.enabled),
   },
+  {
+    featureKey: 'commandPad',
+    action: 'commandPad',
+    getHotkey: (coding) => coding.commandPad?.hotkey,
+    isEnabled: (coding) => Boolean(coding.commandPad?.enabled),
+  },
 ]);
 
 /**

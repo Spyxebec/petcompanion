@@ -7,6 +7,7 @@ const {
   MAX_PROMPT_TITLE_CHARS,
   DEFAULT_PROMPT_COACH_MAX_CHARS,
 } = require('./promptCoach');
+const { sanitizeCommandLibrary } = require('./commandPad');
 const { DEFAULT_CODING_APPS } = require('./sessionTracker');
 
 const HOTKEY_RE = /^(?:(?:Ctrl|CommandOrControl|Control|CmdOrCtrl|Alt|Option|Shift|Super)\+)+[A-Za-z0-9]$/;
@@ -19,6 +20,7 @@ const ALLOWED_CODING_TOP_KEYS = new Set([
   'stuckDetector',
   'journal',
   'promptCoach',
+  'commandPad',
   'codingApps',
 ]);
 
@@ -36,6 +38,7 @@ const SUBFEATURE_KEY_ALLOWLIST = {
   stuckDetector: new Set(['enabled', 'idleSec', 'minSessionMin', 'cooldownMin']),
   journal: new Set(['enabled', 'hotkey', 'keepDays']),
   promptCoach: new Set(['enabled', 'hotkey', 'libraryHotkey', 'maxChars', 'allowCloudFallback']),
+  commandPad: new Set(['enabled', 'hotkey']),
 };
 
 function createDefaultCodingSettings() {
@@ -75,6 +78,10 @@ function createDefaultCodingSettings() {
       libraryHotkey: 'Ctrl+Alt+Shift+P',
       maxChars: DEFAULT_PROMPT_COACH_MAX_CHARS,
       allowCloudFallback: false,
+    },
+    commandPad: {
+      enabled: true,
+      hotkey: 'Ctrl+Alt+K',
     },
     codingApps: DEFAULT_CODING_APPS.slice(),
     journalEntries: [],
@@ -168,6 +175,10 @@ function sanitizeCodingSettings(raw = {}) {
       allowCloudFallback: typeof src.promptCoach?.allowCloudFallback === 'boolean'
         ? src.promptCoach.allowCloudFallback
         : d.promptCoach.allowCloudFallback,
+    },
+    commandPad: {
+      enabled: typeof src.commandPad?.enabled === 'boolean' ? src.commandPad.enabled : d.commandPad.enabled,
+      hotkey: sanitizeHotkey(src.commandPad?.hotkey, d.commandPad.hotkey),
     },
     codingApps: sanitizeCodingApps(src.codingApps, d.codingApps),
     journalEntries: boundedJournal,
@@ -300,8 +311,17 @@ function validatePromptCoachSettingsPatch(patch) {
   return { ok: true, value: res.value.promptCoach };
 }
 
+function validateCommandPadSettingsPatch(patch) {
+  if (!patch || typeof patch !== 'object' || Array.isArray(patch)) {
+    return { ok: false, error: 'Invalid commandPad settings payload' };
+  }
+  const res = validateCodingSettingsPatch({ commandPad: patch });
+  if (!res.ok) return res;
+  return { ok: true, value: res.value.commandPad };
+}
+
 /**
- * Pure migration from v9 -> v10 preserving all v9 keys and adding coding defaults (OFF) + promptLibrary.
+ * Pure migration from v9 -> v10 preserving all v9 keys and adding coding defaults (OFF) + promptLibrary + commandLibrary.
  */
 function migrateStateV9ToV10(rawState = {}) {
   const base = rawState && typeof rawState === 'object' ? { ...rawState } : {};
@@ -315,6 +335,7 @@ function migrateStateV9ToV10(rawState = {}) {
       coding: sanitizeCodingSettings(existingSettings.coding),
     },
     promptLibrary: sanitizePromptLibrary(base.promptLibrary),
+    commandLibrary: sanitizeCommandLibrary(base.commandLibrary),
   };
 }
 
@@ -326,5 +347,6 @@ module.exports = {
   validateCodingSettingsPatch,
   applyCodingSettingsPatch,
   validatePromptCoachSettingsPatch,
+  validateCommandPadSettingsPatch,
   migrateStateV9ToV10,
 };

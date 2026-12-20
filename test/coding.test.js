@@ -44,9 +44,21 @@ const {
   formatDerivedJournalFallback,
 } = require('../coding/journal');
 const {
+  MAX_COMMAND_LIBRARY_ENTRIES,
+  normalizeTags,
+  validateCommandPayload,
+  sanitizeCommandLibrary,
+  addCommand,
+  updateCommand,
+  removeCommand,
+  searchCommands,
+  parseCmdSlashCommand,
+} = require('../coding/commandPad');
+const {
   createDefaultCodingSettings,
   validateCodingSettingsPatch,
   applyCodingSettingsPatch,
+  validateCommandPadSettingsPatch,
   migrateStateV9ToV10,
 } = require('../coding/state-v10');
 const {
@@ -897,4 +909,96 @@ test('regression when coding.enabled=false: zero hotkeys, zero stuck detection, 
     evaluateFocusSuppression({ focusActive: false, muteProactive: true, triggerId: 'boredom', kind: 'proactive' }).suppressed,
     false,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 9. Command Pad (CRUD, tags, search, /cmd, strict validation, hotkey gating, privacy)
+// ---------------------------------------------------------------------------
+test('commandPad: add/update/delete/search, required title & command, tag normalization, 100-entry cap', () => {
+  assert.deepEqual(normalizeTags('Git, Undo Commit, git,  NPM  '), ['git', 'undo-commit', 'npm']);
+  assert.equal(validateCommandPayload({ title: 'x', command: 'echo hi', extra: true }).ok, false);
+  assert.equal(validateCommandPayload({ title: '', command: 'echo hi' }).ok, false);
+  assert.equal(validateCommandPayload({ title: 'Hello', command: '  ' }).ok, false);
+
+  let lib = [];
+  const added1 = addCommand(lib, { title: 'Undo commit', command: 'git reset --soft HEAD~1', tags: 'Git, Undo' }, 1000);
+  assert.equal(added1.ok, true);
+  assert.deepEqual(added1.entry.tags, ['git', 'undo']);
+  lib = added1.library;
+
+  const added2 = addCommand(lib, { title: 'List containers', command: 'docker ps -a', tags: ['Docker', 'ops'] }, 2000);
+  assert.equal(added2.ok, true);
+  lib = added2.library;
+
+  assert.equal(searchCommands(lib, 'undo').length, 1);
+  assert.equal(searchCommands(lib, 'docker ps').length, 1);
+  assert.equal(searchCommands(lib, 'ops').length, 1);
+  assert.equal(searchCommands(lib, '')[0].id, added2.entry.id);
+
+  const upd = updateCommand(lib, added1.entry.id, { title: 'Soft reset', tags: ['git', 'reset'] }, 3000);
+  assert.equal(upd.ok, true);
+  assert.equal(upd.entry.title, 'Soft reset');
+  assert.deepEqual(upd.entry.tags, ['git', 'reset']);
+  lib = upd.library;
+
+  assert.equal(updateCommand(lib, added1.entry.id, { badKey: 123 }).ok, false);
+
+  const del = removeCommand(lib, added2.entry.id);
+  assert.equal(del.removed, true);
+  lib = del.library;
+  assert.equal(lib.length, 1);
+
+  for (let i = lib.length; i < MAX_COMMAND_LIBRARY_ENTRIES; i += 1) {
+    const r = addCommand(lib, { title: `Cmd ${i}`, command: `echo ${i}` }, 4000 + i);
+    assert.equal(r.ok, true);
+    lib = r.library;
+  }
+  const fullRes = addCommand(lib, { title: 'Overflow', command: 'echo 101' }, 9999);
+  assert.equal(fullRes.ok, false);
+  assert.equal(fullRes.reason, 'full');
+  assert.equal(fullRes.library.length, 100);
+
+  const cleaned = sanitizeCommandLibrary([
+    null,
+    { id: 'ok1', title: 'Valid', command: 'npm test', tags: ['Node'] },
+    { id: 'ok1', title: 'Dup', command: 'echo dup' },
+    { id: 'bad1', title: '', command: 'echo missing-title' },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.deepEqual(cleaned[0].tags, ['node']);
+});
+
+test('commandPad: /cmd parsing, settings validation, hotkey gating, and regression when coding.enabled=false', () => {
+  assert.deepEqual(parseCmdSlashCommand('/cmd'), { matched: true, query: '' });
+  assert.deepEqual(parseCmdSlashCommand('/CMD git reset'), { matched: true, query: 'git reset' });
+  assert.deepEqual(parseCmdSlashCommand('/clear'), { matched: false, query: '' });
+
+  const defaults = createDefaultCodingSettings();
+  assert.equal(defaults.enabled, false);
+  assert.deepEqual(defaults.commandPad, { enabled: true, hotkey: 'Ctrl+Alt+K' });
+
+  assert.equal(validateCommandPadSettingsPatch({ enabled: false }).ok, true);
+  assert.equal(validateCommandPadSettingsPatch({ hotkey: 'Ctrl+Alt+K' }).ok, true);
+  assert.equal(validateCommandPadSettingsPatch({ unknownKey: true }).ok, false);
+  assert.equal(validateCommandPadSettingsPatch({ enabled: 'yes' }).ok, false);
+
+  assert.deepEqual(getDesiredCodingHotkeys(defaults), []);
+  const masterOnCmdOff = applyCodingSettingsPatch(defaults, { enabled: true, commandPad: { enabled: false } });
+  assert.equal(getDesiredCodingHotkeys(masterOnCmdOff).some((h) => h.featureKey === 'commandPad'), false);
+  const masterOnCmdOn = applyCodingSettingsPatch(defaults, { enabled: true, commandPad: { enabled: true } });
+  const cmdHk = getDesiredCodingHotkeys(masterOnCmdOn).find((h) => h.featureKey === 'commandPad');
+  assert.ok(cmdHk);
+  assert.equal(cmdHk.displayHotkey, 'Ctrl+Alt+K');
+
+  const migrated = migrateStateV9ToV10({ version: 9, pets: [{ id: 'p1' }] });
+  assert.deepEqual(migrated.commandLibrary, []);
+  assert.equal(migrated.settings.coding.commandPad.hotkey, 'Ctrl+Alt+K');
+  assert.equal(migrated.settings.coding.enabled, false);
+
+  const cmdPadSrc = fs.readFileSync(path.join(__dirname, '..', 'coding', 'commandPad.js'), 'utf8');
+  assert.equal(/child_process|exec\(|spawn\(/i.test(cmdPadSrc), false);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.match(html, /id="command-pad-modal"/);
+  assert.match(html, /Saved commands are stored locally as plaintext/i);
+  assert.match(html, /never auto-executes/i);
 });

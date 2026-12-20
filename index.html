@@ -1140,6 +1140,7 @@
       gap: 8px;
       z-index: 32;
       opacity: 0;
+      pointer-events: none;
       left: 50%;
       top: 50%;
       transform: translate(-50%, -50%);
@@ -1149,6 +1150,7 @@
     .coding-panel-modal.open {
       display: flex;
       opacity: 1;
+      pointer-events: auto;
     }
 
     .coding-panel-body {
@@ -1246,6 +1248,85 @@
       gap: 6px;
       font-weight: 600;
       color: #ffefd6;
+    }
+
+    .cmd-pad-item {
+      cursor: pointer;
+    }
+
+    .cmd-pad-item.selected {
+      background: rgba(217, 161, 108, 0.16);
+      border-color: rgba(255, 207, 143, 0.52);
+    }
+
+    .cmd-pad-code {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 10.5px;
+      color: #e8d8c5;
+      background: rgba(0, 0, 0, 0.22);
+      padding: 3px 6px;
+      border-radius: 6px;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .cmd-pad-tags {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .cmd-pad-tag {
+      font-size: 9.5px;
+      padding: 1px 6px;
+      border-radius: 999px;
+      background: rgba(255, 207, 143, 0.12);
+      border: 1px solid rgba(255, 224, 178, 0.18);
+      color: #f3c892;
+    }
+
+    .cmd-pad-actions {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+      justify-content: flex-end;
+    }
+
+    .cmd-pad-form {
+      display: none;
+      flex-direction: column;
+      gap: 6px;
+      padding: 8px;
+      border-radius: 10px;
+      background: rgba(255, 240, 220, 0.06);
+      border: 1px solid rgba(255, 224, 178, 0.18);
+    }
+
+    .cmd-pad-form.open {
+      display: flex;
+    }
+
+    .cmd-pad-toast {
+      position: fixed;
+      left: 50%;
+      bottom: 20px;
+      transform: translateX(-50%);
+      padding: 5px 12px;
+      border-radius: 999px;
+      background: rgba(34, 25, 22, 0.96);
+      border: 1px solid rgba(255, 207, 143, 0.48);
+      color: #fff6ea;
+      font-size: 11px;
+      font-weight: 600;
+      pointer-events: none;
+      opacity: 0;
+      z-index: 40;
+      transition: opacity 150ms ease;
+    }
+
+    .cmd-pad-toast.open {
+      opacity: 1;
     }
 
     .coding-btn-sm {
@@ -1482,6 +1563,14 @@
 
       <div class="coding-feature-row">
         <div class="coding-feature-top">
+          <label><input id="coding-opt-command-pad" type="checkbox"> Command Pad</label>
+          <span id="hotkey-status-commandPad" class="coding-hotkey-badge">Ctrl+Alt+K</span>
+        </div>
+        <span class="coding-feature-sub">Local saved command/snippet palette (/cmd). Copy or insert into chat only — never auto-runs.</span>
+      </div>
+
+      <div class="coding-feature-row">
+        <div class="coding-feature-top">
           <label><input id="coding-opt-stuck" type="checkbox"> Stuck Detector (opt-in)</label>
           <span class="coding-hotkey-badge">20m cooldown</span>
         </div>
@@ -1492,6 +1581,7 @@
       <div style="display:flex;gap:6px;">
         <button id="coding-open-journal-btn" class="coding-btn-sm" type="button">Journal</button>
         <button id="coding-open-library-btn" class="coding-btn-sm" type="button">Library</button>
+        <button id="coding-open-command-pad-btn" class="coding-btn-sm" type="button">Commands</button>
       </div>
       <button id="coding-settings-done" class="coding-btn-sm primary" type="button">Done</button>
     </div>
@@ -1525,6 +1615,35 @@
       <button id="prompt-lib-cancel" class="coding-btn-sm" type="button">Close</button>
     </div>
   </div>
+
+  <div id="command-pad-modal" class="coding-panel-modal" role="dialog" aria-label="Command pad palette">
+    <div class="adopt-header">
+      <span>Command Pad (Ctrl+Alt+K)</span>
+      <button id="cmd-pad-close" class="game-close" type="button" aria-label="Close command pad">×</button>
+    </div>
+    <div class="coding-notice">Saved commands are stored locally as plaintext — don't save secrets. Copy or insert only; never auto-executes.</div>
+    <div style="display:flex;gap:6px;align-items:center;">
+      <input id="cmd-pad-search" class="adopt-input" style="flex:1;min-width:0;" type="search" placeholder="Search title, command, tags..." autocomplete="off">
+      <button id="cmd-pad-new-btn" class="coding-btn-sm primary" type="button">Save command...</button>
+    </div>
+    <form id="cmd-pad-form" class="cmd-pad-form">
+      <input id="cmd-pad-title-input" class="adopt-input" type="text" maxlength="60" placeholder="Title (e.g. Git undo commit)" autocomplete="off">
+      <input id="cmd-pad-command-input" class="adopt-input" style="font-family:ui-monospace,Consolas,monospace;" type="text" maxlength="2000" placeholder="Command (e.g. git reset --soft HEAD~1)" autocomplete="off">
+      <input id="cmd-pad-tags-input" class="adopt-input" type="text" maxlength="160" placeholder="Tags (comma-separated, e.g. git, undo)" autocomplete="off">
+      <div id="cmd-pad-form-error" class="coding-feature-sub" style="color:#fda4af;display:none;"></div>
+      <div style="display:flex;justify-content:flex-end;gap:6px;">
+        <button id="cmd-pad-form-cancel" class="coding-btn-sm" type="button">Cancel</button>
+        <button id="cmd-pad-form-save" class="coding-btn-sm primary" type="submit">Save</button>
+      </div>
+    </form>
+    <div id="cmd-pad-list" class="coding-panel-body" style="max-height:220px;"></div>
+    <div class="adopt-actions" style="justify-content:space-between;align-items:center;">
+      <span class="coding-feature-sub">↑↓ navigate · Enter copy · Esc close</span>
+      <button id="cmd-pad-cancel" class="coding-btn-sm" type="button">Close</button>
+    </div>
+  </div>
+
+  <div id="cmd-pad-toast" class="cmd-pad-toast" role="status" aria-live="polite"></div>
 
   <div id="debug-overlay" aria-live="off"></div>
 
