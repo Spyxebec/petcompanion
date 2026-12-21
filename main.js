@@ -6033,12 +6033,12 @@ function registerIpcHandlers() {
       return { ok: false, error: 'Search query must be a string.' };
     }
     const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
-    const result = searchCommandsFuzzy(lib, query || '', { limit: 8 });
+    const result = searchCommandsFuzzy(lib, query || '', { limit: 100 });
     return {
       ok: true,
       items: result.items,
       total: result.total,
-      remaining: result.remaining,
+      remaining: Math.max(0, result.total - 8),
       topTags: result.topTags,
       libraryTotal: lib.length,
     };

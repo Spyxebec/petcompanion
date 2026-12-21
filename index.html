@@ -1298,6 +1298,32 @@
       gap: 3px;
       max-height: 270px;
       padding-right: 2px;
+      overflow-y: auto;
+      scrollbar-width: none;
+    }
+
+    .cmd-pad-list-compact:hover,
+    .cmd-pad-list-compact.is-scrolling {
+      scrollbar-width: thin;
+      scrollbar-color: rgba(243, 200, 146, 0.35) transparent;
+    }
+
+    .cmd-pad-list-compact::-webkit-scrollbar {
+      width: 5px;
+    }
+
+    .cmd-pad-list-compact::-webkit-scrollbar-track {
+      background: transparent;
+    }
+
+    .cmd-pad-list-compact::-webkit-scrollbar-thumb {
+      background: transparent;
+      border-radius: 999px;
+    }
+
+    .cmd-pad-list-compact:hover::-webkit-scrollbar-thumb,
+    .cmd-pad-list-compact.is-scrolling::-webkit-scrollbar-thumb {
+      background: rgba(243, 200, 146, 0.35);
     }
 
     .cmd-pad-item {

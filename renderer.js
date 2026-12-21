@@ -6712,7 +6712,10 @@ async function renderCommandPadList(query = '', { preserveId = null } = {}) {
 
     const idxBadge = document.createElement('span');
     idxBadge.className = 'cmd-pad-idx';
-    idxBadge.textContent = String(idx + 1);
+    idxBadge.textContent = idx < 8 ? String(idx + 1) : '·';
+    if (idx >= 8) {
+      idxBadge.style.opacity = '0.4';
+    }
     card.appendChild(idxBadge);
 
     const pinBtn = document.createElement('button');
@@ -6808,6 +6811,14 @@ function closeCommandPadModal() {
 }
 
 document.getElementById('cmd-pad-close')?.addEventListener('click', closeCommandPadModal);
+let commandPadScrollTimer = null;
+commandPadListEl?.addEventListener('scroll', () => {
+  commandPadListEl.classList.add('is-scrolling');
+  clearTimeout(commandPadScrollTimer);
+  commandPadScrollTimer = setTimeout(() => {
+    commandPadListEl.classList.remove('is-scrolling');
+  }, 600);
+}, { passive: true });
 document.getElementById('cmd-pad-new-btn')?.addEventListener('click', () => {
   const prefill = (commandPadSearchEl?.value || '').trim() || (chatOpen ? chatInput.value.trim() : '');
   openCommandPadForm(null, prefill);
