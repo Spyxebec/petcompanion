@@ -120,6 +120,16 @@ contextBridge.exposeInMainWorld('petAPI', {
   deletePromptFromLibrary: (id) => ipcRenderer.invoke('coding:delete-prompt', id),
   getPromptCoachSettings: () => ipcRenderer.invoke('coding:get-prompt-coach-settings'),
   setPromptCoachSettings: (patch) => ipcRenderer.invoke('coding:set-prompt-coach-settings', patch),
+  getCommandPadSettings: () => ipcRenderer.invoke('coding:get-command-pad-settings'),
+  setCommandPadSettings: (patch) => ipcRenderer.invoke('coding:set-command-pad-settings', patch),
+  listCommands: (query) => ipcRenderer.invoke('coding:list-commands', query),
+  saveCommand: (entry) => ipcRenderer.invoke('coding:save-command', entry),
+  updateCommand: (id, patch) => ipcRenderer.invoke('coding:update-command', { id, patch }),
+  deleteCommand: (id) => ipcRenderer.invoke('coding:delete-command', id),
+  recordCommandUse: (id) => ipcRenderer.invoke('coding:record-command-use', id),
+  toggleCommandPin: (id) => ipcRenderer.invoke('coding:toggle-command-pin', id),
+  openCommandPalette: (query) => ipcRenderer.invoke('coding:open-command-palette', query),
+  explainCommand: (payload) => ipcRenderer.invoke('coding:explain-command', payload),
   getLastCodingDecision: () => ipcRenderer.invoke('coding:get-last-decision'),
   onCodingHotkey: (callback) => {
     const listener = (_event, payload) => callback(payload);
@@ -137,7 +147,7 @@ contextBridge.exposeInMainWorld('petAPI', {
     return () => ipcRenderer.removeListener('coding:settings', listener);
   },
   onCodingPanel: (callback) => {
-    const listener = (_event, panel) => callback(panel);
+    const listener = (_event, panel, data) => callback(panel, data);
     ipcRenderer.on('coding:open-panel', listener);
     return () => ipcRenderer.removeListener('coding:open-panel', listener);
   },

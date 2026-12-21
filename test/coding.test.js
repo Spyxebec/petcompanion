@@ -44,9 +44,26 @@ const {
   formatDerivedJournalFallback,
 } = require('../coding/journal');
 const {
+  MAX_COMMAND_LIBRARY_ENTRIES,
+  normalizeTags,
+  validateCommandPayload,
+  sanitizeCommandLibrary,
+  addCommand,
+  updateCommand,
+  removeCommand,
+  recordCommandUse,
+  toggleCommandPin,
+  getTopTags,
+  searchCommandsFuzzy,
+  searchCommands,
+  mapNumberKeyToIndex,
+  parseCmdSlashCommand,
+} = require('../coding/commandPad');
+const {
   createDefaultCodingSettings,
   validateCodingSettingsPatch,
   applyCodingSettingsPatch,
+  validateCommandPadSettingsPatch,
   migrateStateV9ToV10,
 } = require('../coding/state-v10');
 const {
@@ -897,4 +914,190 @@ test('regression when coding.enabled=false: zero hotkeys, zero stuck detection, 
     evaluateFocusSuppression({ focusActive: false, muteProactive: true, triggerId: 'boredom', kind: 'proactive' }).suppressed,
     false,
   );
+});
+
+// ---------------------------------------------------------------------------
+// 9. Command Pad (CRUD, tags, search, /cmd, strict validation, hotkey gating, privacy)
+// ---------------------------------------------------------------------------
+test('commandPad: add/update/delete/search, required title & command, tag normalization, 100-entry cap', () => {
+  assert.deepEqual(normalizeTags('Git, Undo Commit, git,  NPM  '), ['git', 'undo-commit', 'npm']);
+  assert.equal(validateCommandPayload({ title: 'x', command: 'echo hi', extra: true }).ok, false);
+  assert.equal(validateCommandPayload({ title: '', command: 'echo hi' }).ok, false);
+  assert.equal(validateCommandPayload({ title: 'Hello', command: '  ' }).ok, false);
+
+  let lib = [];
+  const added1 = addCommand(lib, { title: 'Undo commit', command: 'git reset --soft HEAD~1', tags: 'Git, Undo' }, 1000);
+  assert.equal(added1.ok, true);
+  assert.deepEqual(added1.entry.tags, ['git', 'undo']);
+  lib = added1.library;
+
+  const added2 = addCommand(lib, { title: 'List containers', command: 'docker ps -a', tags: ['Docker', 'ops'] }, 2000);
+  assert.equal(added2.ok, true);
+  lib = added2.library;
+
+  assert.equal(searchCommands(lib, 'undo').length, 1);
+  assert.equal(searchCommands(lib, 'docker ps').length, 1);
+  assert.equal(searchCommands(lib, 'ops').length, 1);
+  assert.equal(searchCommands(lib, '')[0].id, added2.entry.id);
+
+  const upd = updateCommand(lib, added1.entry.id, { title: 'Soft reset', tags: ['git', 'reset'] }, 3000);
+  assert.equal(upd.ok, true);
+  assert.equal(upd.entry.title, 'Soft reset');
+  assert.deepEqual(upd.entry.tags, ['git', 'reset']);
+  lib = upd.library;
+
+  assert.equal(updateCommand(lib, added1.entry.id, { badKey: 123 }).ok, false);
+
+  const del = removeCommand(lib, added2.entry.id);
+  assert.equal(del.removed, true);
+  lib = del.library;
+  assert.equal(lib.length, 1);
+
+  for (let i = lib.length; i < MAX_COMMAND_LIBRARY_ENTRIES; i += 1) {
+    const r = addCommand(lib, { title: `Cmd ${i}`, command: `echo ${i}` }, 4000 + i);
+    assert.equal(r.ok, true);
+    lib = r.library;
+  }
+  const fullRes = addCommand(lib, { title: 'Overflow', command: 'echo 101' }, 9999);
+  assert.equal(fullRes.ok, false);
+  assert.equal(fullRes.reason, 'full');
+  assert.equal(fullRes.library.length, 100);
+
+  const cleaned = sanitizeCommandLibrary([
+    null,
+    { id: 'ok1', title: 'Valid', command: 'npm test', tags: ['Node'] },
+    { id: 'ok1', title: 'Dup', command: 'echo dup' },
+    { id: 'bad1', title: '', command: 'echo missing-title' },
+  ]);
+  assert.equal(cleaned.length, 1);
+  assert.deepEqual(cleaned[0].tags, ['node']);
+});
+
+test('commandPad: /cmd parsing, settings validation, hotkey gating, and regression when coding.enabled=false', () => {
+  assert.deepEqual(parseCmdSlashCommand('/cmd'), { matched: true, query: '' });
+  assert.deepEqual(parseCmdSlashCommand('/CMD git reset'), { matched: true, query: 'git reset' });
+  assert.deepEqual(parseCmdSlashCommand('/clear'), { matched: false, query: '' });
+
+  const defaults = createDefaultCodingSettings();
+  assert.equal(defaults.enabled, false);
+  assert.deepEqual(defaults.commandPad, { enabled: true, hotkey: 'Ctrl+Alt+K' });
+
+  assert.equal(validateCommandPadSettingsPatch({ enabled: false }).ok, true);
+  assert.equal(validateCommandPadSettingsPatch({ hotkey: 'Ctrl+Alt+K' }).ok, true);
+  assert.equal(validateCommandPadSettingsPatch({ unknownKey: true }).ok, false);
+  assert.equal(validateCommandPadSettingsPatch({ enabled: 'yes' }).ok, false);
+
+  assert.deepEqual(getDesiredCodingHotkeys(defaults), []);
+  const masterOnCmdOff = applyCodingSettingsPatch(defaults, { enabled: true, commandPad: { enabled: false } });
+  assert.equal(getDesiredCodingHotkeys(masterOnCmdOff).some((h) => h.featureKey === 'commandPad'), false);
+  const masterOnCmdOn = applyCodingSettingsPatch(defaults, { enabled: true, commandPad: { enabled: true } });
+  const cmdHk = getDesiredCodingHotkeys(masterOnCmdOn).find((h) => h.featureKey === 'commandPad');
+  assert.ok(cmdHk);
+  assert.equal(cmdHk.displayHotkey, 'Ctrl+Alt+K');
+
+  const migrated = migrateStateV9ToV10({ version: 9, pets: [{ id: 'p1' }] });
+  assert.deepEqual(migrated.commandLibrary, []);
+  assert.equal(migrated.settings.coding.commandPad.hotkey, 'Ctrl+Alt+K');
+  assert.equal(migrated.settings.coding.enabled, false);
+
+  const cmdPadSrc = fs.readFileSync(path.join(__dirname, '..', 'coding', 'commandPad.js'), 'utf8');
+  assert.equal(/child_process|exec\(|spawn\(/i.test(cmdPadSrc), false);
+  const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
+  assert.match(html, /id="command-pad-modal"/);
+  assert.match(html, /Enter copy · Shift\+Enter insert · Ctrl\+P pin · Del delete · Esc close/);
+});
+
+test('commandPad: fuzzy search, ranking, frecency, pin, tags AND-match, highlight ranges, number keys', () => {
+  const lib = [
+    { id: 'c1', title: 'Git Status', command: 'git status', tags: ['git', 'info'], pinned: false, useCount: 1, lastUsedAt: 1000, updatedAt: 1000 },
+    { id: 'c2', title: 'Docker PS', command: 'docker ps -a', tags: ['docker', 'ops'], pinned: false, useCount: 3, lastUsedAt: 2000, updatedAt: 2000 },
+    { id: 'c3', title: 'gs', command: 'git show --stat', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 500 },
+    { id: 'c4', title: 'Git Stash', command: 'git stash pop', tags: ['git', 'ops'], pinned: true, useCount: 2, lastUsedAt: 3000, updatedAt: 3000 },
+    { id: 'c5', title: 'NPM Test', command: 'npm test', tags: ['node', 'test'], pinned: false, useCount: 5, lastUsedAt: 4000, updatedAt: 4000 },
+    { id: 'c6', title: 'Git Log', command: 'git log -n 10 --oneline', tags: ['git', 'info'], pinned: false, useCount: 2, lastUsedAt: 1500, updatedAt: 1500 },
+    { id: 'c7', title: 'List Files', command: 'ls -la', tags: ['shell'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 100 },
+    { id: 'c8', title: 'Docker Logs', command: 'docker logs -f app', tags: ['docker', 'ops'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 200 },
+    { id: 'c9', title: 'Git Diff', command: 'git diff --stat', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 300 },
+    { id: 'c10', title: 'Git Branch', command: 'git branch -a', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 400 },
+  ];
+
+  // "gs" matches exact title 'gs' (c3) over fuzzy 'git status' (c1), but pinned 'Git Stash' (c4) leads pinned section
+  const gsRes = searchCommandsFuzzy(lib, 'gs');
+  assert.ok(gsRes.items.some((r) => r.entry.id === 'c1'));
+  assert.equal(gsRes.items[0].entry.id, 'c4'); // pinned matches 'g' + 's'
+  const unpinnedGs = gsRes.items.filter((r) => !r.entry.pinned);
+  assert.equal(unpinnedGs[0].entry.id, 'c3'); // exact title outranks fuzzy
+
+  // "gst" matches git status / git stash
+  const gstRes = searchCommandsFuzzy(lib, 'gst');
+  assert.ok(gstRes.items.some((r) => r.entry.id === 'c1'));
+
+  // "dps" matches docker ps
+  const dpsRes = searchCommandsFuzzy(lib, 'dps');
+  assert.equal(dpsRes.items[0].entry.id, 'c2');
+
+  // "git status" ranks Git Status first
+  const exactRes = searchCommandsFuzzy(lib, 'git status');
+  assert.equal(exactRes.items[0].entry.id, 'c1');
+
+  // Highlight ranges are valid non-empty bounds
+  for (const row of dpsRes.items) {
+    for (const [s, e] of row.titleRanges) {
+      assert.ok(s >= 0 && e > s && e <= row.entry.title.length);
+    }
+    for (const [s, e] of row.commandRanges) {
+      assert.ok(s >= 0 && e > s && e <= row.entry.command.length);
+    }
+  }
+
+  // Empty query: pinned first, then recent, then frequent, capped at 8, reports total & remaining
+  const emptyRes = searchCommandsFuzzy(lib, '', { limit: 8 });
+  assert.equal(emptyRes.items.length, 8);
+  assert.equal(emptyRes.total, 10);
+  assert.equal(emptyRes.remaining, 2);
+  assert.equal(emptyRes.items[0].section, 'pinned');
+  assert.equal(emptyRes.items[0].entry.id, 'c4');
+  assert.equal(emptyRes.items[1].section, 'recent');
+
+  // Tags AND-match (#git #ops -> only c4)
+  const tagAnd = searchCommandsFuzzy(lib, '#git #ops');
+  assert.equal(tagAnd.total, 1);
+  assert.equal(tagAnd.items[0].entry.id, 'c4');
+
+  // Top tags capped to 6
+  const topTags = getTopTags(lib, 6);
+  assert.equal(topTags[0], 'git');
+  assert.ok(topTags.length <= 6);
+
+  // Number key mapping 1..8 -> 0..7
+  assert.equal(mapNumberKeyToIndex('1', 8), 0);
+  assert.equal(mapNumberKeyToIndex('8', 8), 7);
+  assert.equal(mapNumberKeyToIndex('8', 5), -1);
+  assert.equal(mapNumberKeyToIndex('0', 8), -1);
+  assert.equal(mapNumberKeyToIndex('9', 8), -1);
+  assert.equal(mapNumberKeyToIndex('a', 8), -1);
+
+  // Pin toggle & frecency increment
+  const pinned = toggleCommandPin(lib, 'c1');
+  assert.equal(pinned.ok, true);
+  assert.equal(pinned.entry.pinned, true);
+  const used = recordCommandUse(pinned.library, 'c1', 99999);
+  assert.equal(used.ok, true);
+  assert.equal(used.entry.useCount, 2);
+  assert.equal(used.entry.lastUsedAt, 99999);
+
+  // No-match returns 0 items cleanly (UI shows save-as-new prompt prefilled with query)
+  const noMatch = searchCommandsFuzzy(lib, 'zzzz-no-such-cmd');
+  assert.equal(noMatch.items.length, 0);
+  assert.equal(noMatch.total, 0);
+  assert.equal(noMatch.remaining, 0);
+
+  // Tie-break by frecency (useCount desc, then lastUsedAt desc)
+  const tieLib = [
+    { id: 't1', title: 'Alpha', command: 'echo 1', tags: [], pinned: false, useCount: 1, lastUsedAt: 100, updatedAt: 100 },
+    { id: 't2', title: 'Alpha', command: 'echo 2', tags: [], pinned: false, useCount: 5, lastUsedAt: 50, updatedAt: 50 },
+    { id: 't3', title: 'Alpha', command: 'echo 3', tags: [], pinned: false, useCount: 5, lastUsedAt: 200, updatedAt: 200 },
+  ];
+  const tieRes = searchCommandsFuzzy(tieLib, 'alpha');
+  assert.deepEqual(tieRes.items.map((r) => r.entry.id), ['t3', 't2', 't1']);
 });
