@@ -1250,47 +1250,201 @@
       color: #ffefd6;
     }
 
-    .cmd-pad-item {
+    .cmd-pad-modal {
+      width: 400px;
+      max-height: 492px;
+      padding: 10px 12px;
+      gap: 6px;
+    }
+
+    .cmd-pad-tags-bar {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .cmd-pad-chip {
+      appearance: none;
+      font-size: 9.5px;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 240, 220, 0.06);
+      border: 1px solid rgba(255, 224, 178, 0.16);
+      color: #e8d5c4;
       cursor: pointer;
     }
 
-    .cmd-pad-item.selected {
-      background: rgba(217, 161, 108, 0.16);
-      border-color: rgba(255, 207, 143, 0.52);
+    .cmd-pad-chip:hover {
+      border-color: rgba(255, 207, 143, 0.45);
+      color: #fff6ea;
     }
 
-    .cmd-pad-code {
-      font-family: ui-monospace, Consolas, monospace;
-      font-size: 10.5px;
-      color: #e8d8c5;
-      background: rgba(0, 0, 0, 0.22);
-      padding: 3px 6px;
-      border-radius: 6px;
+    .cmd-pad-chip.active {
+      background: rgba(217, 161, 108, 0.28);
+      border-color: #f3c892;
+      color: #fff6ea;
+    }
+
+    .cmd-pad-section-label {
+      font-size: 9.5px;
+      font-weight: 700;
+      letter-spacing: 0.04em;
+      text-transform: uppercase;
+      color: rgba(243, 200, 146, 0.72);
+      padding: 2px 4px 0;
+    }
+
+    .cmd-pad-list-compact {
+      gap: 3px;
+      max-height: 270px;
+      padding-right: 2px;
+    }
+
+    .cmd-pad-item {
+      cursor: pointer;
+      display: flex;
+      flex-direction: row;
+      align-items: center;
+      gap: 6px;
+      padding: 4px 7px;
+      border-radius: 8px;
+      background: rgba(255, 240, 220, 0.04);
+      border: 1px solid rgba(255, 224, 178, 0.1);
+      min-height: 26px;
+    }
+
+    .cmd-pad-item.selected {
+      background: rgba(217, 161, 108, 0.18);
+      border-color: rgba(255, 207, 143, 0.55);
+    }
+
+    .cmd-pad-idx {
+      flex: 0 0 auto;
+      width: 15px;
+      height: 15px;
+      border-radius: 4px;
+      background: rgba(255, 240, 220, 0.08);
+      color: #f3c892;
+      font-size: 9.5px;
+      font-weight: 700;
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+    }
+
+    .cmd-pad-pin-btn {
+      flex: 0 0 auto;
+      appearance: none;
+      background: transparent;
+      border: none;
+      padding: 0 2px;
+      font-size: 11px;
+      line-height: 1;
+      color: rgba(232, 213, 196, 0.35);
+      cursor: pointer;
+    }
+
+    .cmd-pad-pin-btn.pinned,
+    .cmd-pad-pin-btn:hover {
+      color: #fbbf24;
+    }
+
+    .cmd-pad-main {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+      overflow: hidden;
+    }
+
+    .cmd-pad-title {
+      flex: 0 0 auto;
+      max-width: 46%;
+      font-size: 11px;
+      font-weight: 600;
+      color: #ffefd6;
       white-space: nowrap;
       overflow: hidden;
       text-overflow: ellipsis;
     }
 
-    .cmd-pad-tags {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
+    .cmd-pad-code {
+      flex: 1;
+      min-width: 0;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 10px;
+      color: #d8c5b2;
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
     }
 
-    .cmd-pad-tag {
-      font-size: 9.5px;
-      padding: 1px 6px;
-      border-radius: 999px;
-      background: rgba(255, 207, 143, 0.12);
+    .cmd-pad-hl {
+      background: rgba(251, 191, 36, 0.28);
+      color: #fff6ea;
+      font-weight: 700;
+      border-radius: 2px;
+      padding: 0 1px;
+    }
+
+    .cmd-pad-row-actions {
+      flex: 0 0 auto;
+      display: none;
+      align-items: center;
+      gap: 2px;
+    }
+
+    .cmd-pad-item.selected .cmd-pad-row-actions,
+    .cmd-pad-item:hover .cmd-pad-row-actions {
+      display: inline-flex;
+    }
+
+    .cmd-pad-mini-btn {
+      appearance: none;
       border: 1px solid rgba(255, 224, 178, 0.18);
+      background: rgba(255, 240, 220, 0.08);
       color: #f3c892;
+      border-radius: 5px;
+      padding: 1px 4px;
+      font-size: 9px;
+      cursor: pointer;
     }
 
-    .cmd-pad-actions {
-      display: flex;
-      flex-wrap: wrap;
-      gap: 4px;
-      justify-content: flex-end;
+    .cmd-pad-mini-btn:hover {
+      background: rgba(255, 207, 143, 0.22);
+      color: #fff6ea;
+    }
+
+    .cmd-pad-preview {
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 10.5px;
+      line-height: 1.35;
+      color: #fdf6ec;
+      background: rgba(0, 0, 0, 0.28);
+      border: 1px solid rgba(255, 224, 178, 0.16);
+      border-radius: 8px;
+      padding: 5px 8px;
+      max-height: 44px;
+      overflow-y: auto;
+      word-break: break-all;
+      display: none;
+    }
+
+    .cmd-pad-preview.open {
+      display: block;
+    }
+
+    .cmd-pad-more {
+      font-size: 10px;
+      color: rgba(243, 200, 146, 0.8);
+      padding: 1px 4px;
+    }
+
+    .cmd-pad-hint {
+      font-size: 9.5px;
+      color: rgba(232, 213, 196, 0.68);
+      line-height: 1.3;
     }
 
     .cmd-pad-form {
@@ -1616,31 +1770,30 @@
     </div>
   </div>
 
-  <div id="command-pad-modal" class="coding-panel-modal" role="dialog" aria-label="Command pad palette">
+  <div id="command-pad-modal" class="coding-panel-modal cmd-pad-modal" role="dialog" aria-label="Command pad palette">
     <div class="adopt-header">
       <span>Command Pad (Ctrl+Alt+K)</span>
       <button id="cmd-pad-close" class="game-close" type="button" aria-label="Close command pad">×</button>
     </div>
-    <div class="coding-notice">Saved commands are stored locally as plaintext — don't save secrets. Copy or insert only; never auto-executes.</div>
     <div style="display:flex;gap:6px;align-items:center;">
-      <input id="cmd-pad-search" class="adopt-input" style="flex:1;min-width:0;" type="search" placeholder="Search title, command, tags..." autocomplete="off">
-      <button id="cmd-pad-new-btn" class="coding-btn-sm primary" type="button">Save command...</button>
+      <input id="cmd-pad-search" class="adopt-input" style="flex:1;min-width:0;" type="search" placeholder="Fuzzy search or #tag..." autocomplete="off">
+      <button id="cmd-pad-new-btn" class="coding-btn-sm primary" type="button">+ New</button>
     </div>
+    <div id="cmd-pad-tags-bar" class="cmd-pad-tags-bar" style="display:none;"></div>
     <form id="cmd-pad-form" class="cmd-pad-form">
-      <input id="cmd-pad-title-input" class="adopt-input" type="text" maxlength="60" placeholder="Title (e.g. Git undo commit)" autocomplete="off">
-      <input id="cmd-pad-command-input" class="adopt-input" style="font-family:ui-monospace,Consolas,monospace;" type="text" maxlength="2000" placeholder="Command (e.g. git reset --soft HEAD~1)" autocomplete="off">
-      <input id="cmd-pad-tags-input" class="adopt-input" type="text" maxlength="160" placeholder="Tags (comma-separated, e.g. git, undo)" autocomplete="off">
+      <input id="cmd-pad-title-input" class="adopt-input" type="text" maxlength="60" placeholder="Title (e.g. Git status)" autocomplete="off">
+      <input id="cmd-pad-command-input" class="adopt-input" style="font-family:ui-monospace,Consolas,monospace;" type="text" maxlength="2000" placeholder="Command (e.g. git status)" autocomplete="off">
+      <input id="cmd-pad-tags-input" class="adopt-input" type="text" maxlength="160" placeholder="Tags (comma-separated, e.g. git, ops)" autocomplete="off">
       <div id="cmd-pad-form-error" class="coding-feature-sub" style="color:#fda4af;display:none;"></div>
       <div style="display:flex;justify-content:flex-end;gap:6px;">
         <button id="cmd-pad-form-cancel" class="coding-btn-sm" type="button">Cancel</button>
         <button id="cmd-pad-form-save" class="coding-btn-sm primary" type="submit">Save</button>
       </div>
     </form>
-    <div id="cmd-pad-list" class="coding-panel-body" style="max-height:220px;"></div>
-    <div class="adopt-actions" style="justify-content:space-between;align-items:center;">
-      <span class="coding-feature-sub">↑↓ navigate · Enter copy · Esc close</span>
-      <button id="cmd-pad-cancel" class="coding-btn-sm" type="button">Close</button>
-    </div>
+    <div id="cmd-pad-list" class="coding-panel-body cmd-pad-list-compact"></div>
+    <div id="cmd-pad-more" class="cmd-pad-more" style="display:none;"></div>
+    <div id="cmd-pad-preview" class="cmd-pad-preview" aria-label="Selected command preview"></div>
+    <div class="cmd-pad-hint">Enter copy · Shift+Enter insert · Ctrl+P pin · Del delete · Esc close</div>
   </div>
 
   <div id="cmd-pad-toast" class="cmd-pad-toast" role="status" aria-live="polite"></div>

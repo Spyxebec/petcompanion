@@ -400,7 +400,10 @@ const journalPanelModal = document.getElementById('journal-panel');
 const promptLibraryModal = document.getElementById('prompt-library-modal');
 const commandPadModal = document.getElementById('command-pad-modal');
 const commandPadSearchEl = document.getElementById('cmd-pad-search');
+const commandPadTagsBarEl = document.getElementById('cmd-pad-tags-bar');
 const commandPadListEl = document.getElementById('cmd-pad-list');
+const commandPadMoreEl = document.getElementById('cmd-pad-more');
+const commandPadPreviewEl = document.getElementById('cmd-pad-preview');
 const commandPadFormEl = document.getElementById('cmd-pad-form');
 const commandPadTitleInput = document.getElementById('cmd-pad-title-input');
 const commandPadCommandInput = document.getElementById('cmd-pad-command-input');
@@ -6415,6 +6418,51 @@ document.getElementById('prompt-lib-search')?.addEventListener('input', (e) => {
 });
 
 // --- Command Pad Palette (local saved commands/snippets) ---
+function createHighlightedFragment(text, ranges = []) {
+  const frag = document.createDocumentFragment();
+  const str = String(text || '');
+  if (!Array.isArray(ranges) || ranges.length === 0) {
+    frag.appendChild(document.createTextNode(str));
+    return frag;
+  }
+  let cursor = 0;
+  for (const [start, end] of ranges) {
+    const s = Math.max(cursor, Math.min(str.length, start));
+    const e = Math.max(s, Math.min(str.length, end));
+    if (s > cursor) {
+      frag.appendChild(document.createTextNode(str.slice(cursor, s)));
+    }
+    if (e > s) {
+      const mark = document.createElement('mark');
+      mark.className = 'cmd-pad-hl';
+      mark.textContent = str.slice(s, e);
+      frag.appendChild(mark);
+    }
+    cursor = e;
+  }
+  if (cursor < str.length) {
+    frag.appendChild(document.createTextNode(str.slice(cursor)));
+  }
+  return frag;
+}
+
+function getSelectedCommandEntry() {
+  const row = commandPadItems[commandPadSelectedIdx];
+  return row ? (row.entry || row) : null;
+}
+
+function updateCommandPadPreview() {
+  if (!commandPadPreviewEl) return;
+  const entry = getSelectedCommandEntry();
+  if (entry && entry.command) {
+    commandPadPreviewEl.textContent = entry.command;
+    commandPadPreviewEl.classList.add('open');
+  } else {
+    commandPadPreviewEl.textContent = '';
+    commandPadPreviewEl.classList.remove('open');
+  }
+}
+
 function showCommandPadToast(text = 'Copied') {
   if (!commandPadToastEl) return;
   commandPadToastEl.textContent = text;
@@ -6457,9 +6505,12 @@ function updateCommandPadSelectionHighlight() {
     el.classList.toggle('selected', active);
     if (active) el.scrollIntoView({ block: 'nearest' });
   });
+  updateCommandPadPreview();
 }
 
-async function copyCommandFromPad(commandText) {
+async function copyCommandFromPad(entryOrText) {
+  const entry = typeof entryOrText === 'object' && entryOrText ? entryOrText : null;
+  const commandText = entry ? entry.command : entryOrText;
   if (!commandText) return;
   let copied = false;
   try {
@@ -6479,6 +6530,9 @@ async function copyCommandFromPad(commandText) {
     }
   }
   if (copied) {
+    if (entry?.id) {
+      window.petAPI?.recordCommandUse?.(entry.id);
+    }
     window.AudioManager?.play('blip', { gainScale: 0.55 });
     showCommandPadToast('Copied');
     closeCommandPadModal();
@@ -6487,13 +6541,37 @@ async function copyCommandFromPad(commandText) {
   }
 }
 
-async function insertCommandIntoChat(commandText) {
+async function insertCommandIntoChat(entryOrText) {
+  const entry = typeof entryOrText === 'object' && entryOrText ? entryOrText : null;
+  const commandText = entry ? entry.command : entryOrText;
   if (!commandText) return;
+  if (entry?.id) {
+    window.petAPI?.recordCommandUse?.(entry.id);
+  }
   closeCommandPadModal();
   if (!chatOpen) await openChat();
   chatInput.value = commandText;
   chatInput.focus({ preventScroll: true });
   showCommandPadToast('Inserted into chat');
+}
+
+async function togglePinForCommand(entry) {
+  if (!entry?.id) return;
+  const res = await window.petAPI?.toggleCommandPin?.(entry.id);
+  if (res?.ok) {
+    window.AudioManager?.play('blip', { gainScale: 0.45 });
+    showCommandPadToast(res.entry?.pinned ? 'Pinned' : 'Unpinned');
+    await renderCommandPadList(commandPadSearchEl?.value || '', { preserveId: entry.id });
+  }
+}
+
+async function deleteSelectedCommandWithConfirm(entry) {
+  if (!entry?.id) return;
+  const ok = window.confirm(`Delete saved command "${entry.title || 'Command'}"?`);
+  if (!ok) return;
+  await window.petAPI?.deleteCommand?.(entry.id);
+  showCommandPadToast('Deleted');
+  await renderCommandPadList(commandPadSearchEl?.value || '');
 }
 
 async function explainSavedCommand(commandText) {
@@ -6521,85 +6599,174 @@ async function explainSavedCommand(commandText) {
   }
 }
 
-async function renderCommandPadList(query = '') {
+function renderCommandPadTagsBar(topTags = [], activeQuery = '') {
+  if (!commandPadTagsBarEl) return;
+  if (!Array.isArray(topTags) || topTags.length === 0) {
+    commandPadTagsBarEl.replaceChildren();
+    commandPadTagsBarEl.style.display = 'none';
+    return;
+  }
+  const activeTagTokens = new Set(
+    String(activeQuery || '')
+      .toLowerCase()
+      .split(/\s+/)
+      .filter((t) => t.startsWith('#') && t.length > 1)
+      .map((t) => t.slice(1)),
+  );
+  commandPadTagsBarEl.style.display = 'flex';
+  const chips = topTags.slice(0, 6).map((tag) => {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    const isActive = activeTagTokens.has(tag);
+    btn.className = `cmd-pad-chip${isActive ? ' active' : ''}`;
+    btn.textContent = `#${tag}`;
+    btn.addEventListener('click', () => {
+      const current = (commandPadSearchEl?.value || '').trim();
+      const token = `#${tag}`;
+      let next;
+      if (isActive) {
+        next = current
+          .split(/\s+/)
+          .filter((t) => t.toLowerCase() !== token)
+          .join(' ');
+      } else {
+        next = current ? `${current} ${token}` : token;
+      }
+      if (commandPadSearchEl) {
+        commandPadSearchEl.value = next;
+        commandPadSearchEl.focus({ preventScroll: true });
+      }
+      commandPadSelectedIdx = 0;
+      renderCommandPadList(next);
+    });
+    return btn;
+  });
+  commandPadTagsBarEl.replaceChildren(...chips);
+}
+
+async function renderCommandPadList(query = '', { preserveId = null } = {}) {
   if (!commandPadListEl) return;
   const res = await window.petAPI?.listCommands?.(query);
-  commandPadItems = Array.isArray(res?.items) ? res.items : [];
+  const rawItems = Array.isArray(res?.items) ? res.items : [];
+  const remaining = Number(res?.remaining) || 0;
+  const topTags = Array.isArray(res?.topTags) ? res.topTags : [];
+  commandPadItems = rawItems;
+  renderCommandPadTagsBar(topTags, query);
+
+  if (preserveId) {
+    const foundIdx = commandPadItems.findIndex((r) => (r.entry?.id || r.id) === preserveId);
+    if (foundIdx !== -1) commandPadSelectedIdx = foundIdx;
+  }
   if (commandPadSelectedIdx >= commandPadItems.length) {
     commandPadSelectedIdx = Math.max(0, commandPadItems.length - 1);
   }
+
+  if (commandPadMoreEl) {
+    if (remaining > 0) {
+      commandPadMoreEl.textContent = `…${remaining} more — keep typing`;
+      commandPadMoreEl.style.display = 'block';
+    } else {
+      commandPadMoreEl.textContent = '';
+      commandPadMoreEl.style.display = 'none';
+    }
+  }
+
+  const trimmedQuery = String(query || '').trim();
   if (commandPadItems.length === 0) {
     const emptyEl = document.createElement('div');
     emptyEl.className = 'coding-feature-sub';
-    emptyEl.textContent = query
-      ? 'No matching commands.'
-      : 'No saved commands yet. Click "Save command..." to add one.';
+    emptyEl.style.padding = '8px 4px';
+    emptyEl.textContent = trimmedQuery
+      ? `No matches — press Enter to save '${trimmedQuery}' as a new command`
+      : 'No saved commands yet. Click "+ New" to add one.';
     commandPadListEl.replaceChildren(emptyEl);
+    updateCommandPadPreview();
     return;
   }
 
-  const els = commandPadItems.map((item, idx) => {
+  const nodes = [];
+  const showSections = !trimmedQuery;
+  let lastSection = null;
+  const sectionLabels = { pinned: 'Pinned', recent: 'Recent', frequent: 'Frequent' };
+
+  commandPadItems.forEach((row, idx) => {
+    const entry = row.entry || row;
+    const section = row.section || 'match';
+    if (showSections && section !== lastSection && sectionLabels[section]) {
+      const hdr = document.createElement('div');
+      hdr.className = 'cmd-pad-section-label';
+      hdr.textContent = sectionLabels[section];
+      nodes.push(hdr);
+      lastSection = section;
+    }
+
     const card = document.createElement('div');
-    card.className = `coding-lib-item cmd-pad-item${idx === commandPadSelectedIdx ? ' selected' : ''}`;
+    card.className = `cmd-pad-item${idx === commandPadSelectedIdx ? ' selected' : ''}`;
     card.addEventListener('click', () => {
       commandPadSelectedIdx = idx;
       updateCommandPadSelectionHighlight();
     });
+    card.addEventListener('dblclick', () => {
+      copyCommandFromPad(entry);
+    });
 
-    const top = document.createElement('div');
-    top.className = 'coding-lib-item-top';
-    const titleSpan = document.createElement('span');
-    titleSpan.textContent = item.title || 'Command';
-    top.appendChild(titleSpan);
-    card.appendChild(top);
+    const idxBadge = document.createElement('span');
+    idxBadge.className = 'cmd-pad-idx';
+    idxBadge.textContent = String(idx + 1);
+    card.appendChild(idxBadge);
 
-    const codeEl = document.createElement('div');
+    const pinBtn = document.createElement('button');
+    pinBtn.type = 'button';
+    pinBtn.className = `cmd-pad-pin-btn${entry.pinned ? ' pinned' : ''}`;
+    pinBtn.textContent = entry.pinned ? '★' : '☆';
+    pinBtn.title = entry.pinned ? 'Unpin (Ctrl+P)' : 'Pin (Ctrl+P)';
+    pinBtn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      togglePinForCommand(entry);
+    });
+    card.appendChild(pinBtn);
+
+    const main = document.createElement('div');
+    main.className = 'cmd-pad-main';
+
+    const titleEl = document.createElement('span');
+    titleEl.className = 'cmd-pad-title';
+    titleEl.appendChild(createHighlightedFragment(entry.title || 'Command', row.titleRanges));
+    main.appendChild(titleEl);
+
+    const codeEl = document.createElement('span');
     codeEl.className = 'cmd-pad-code';
-    codeEl.textContent = item.command;
-    codeEl.title = item.command;
-    card.appendChild(codeEl);
+    codeEl.appendChild(createHighlightedFragment(entry.command || '', row.commandRanges));
+    codeEl.title = entry.command || '';
+    main.appendChild(codeEl);
 
-    if (Array.isArray(item.tags) && item.tags.length > 0) {
-      const tagsRow = document.createElement('div');
-      tagsRow.className = 'cmd-pad-tags';
-      for (const tag of item.tags) {
-        const pill = document.createElement('span');
-        pill.className = 'cmd-pad-tag';
-        pill.textContent = tag;
-        tagsRow.appendChild(pill);
-      }
-      card.appendChild(tagsRow);
-    }
+    card.appendChild(main);
 
     const actions = document.createElement('div');
-    actions.className = 'cmd-pad-actions';
-
-    const makeBtn = (label, primary, handler) => {
+    actions.className = 'cmd-pad-row-actions';
+    const makeMini = (label, title, handler) => {
       const b = document.createElement('button');
       b.type = 'button';
-      b.className = `coding-btn-sm${primary ? ' primary' : ''}`;
+      b.className = 'cmd-pad-mini-btn';
       b.textContent = label;
+      b.title = title;
       b.addEventListener('click', (e) => {
         e.stopPropagation();
         handler();
       });
       return b;
     };
-
-    actions.appendChild(makeBtn('Copy', true, () => copyCommandFromPad(item.command)));
-    actions.appendChild(makeBtn('Insert', false, () => insertCommandIntoChat(item.command)));
-    actions.appendChild(makeBtn('Explain', false, () => explainSavedCommand(item.command)));
-    actions.appendChild(makeBtn('Edit', false, () => openCommandPadForm(item)));
-    actions.appendChild(makeBtn('Delete', false, async () => {
-      await window.petAPI?.deleteCommand?.(item.id);
-      await renderCommandPadList(commandPadSearchEl?.value || '');
-    }));
-
+    actions.appendChild(makeMini('Ins', 'Insert into chat (Shift+Enter)', () => insertCommandIntoChat(entry)));
+    actions.appendChild(makeMini('?', 'Explain command', () => explainSavedCommand(entry.command)));
+    actions.appendChild(makeMini('Edit', 'Edit command', () => openCommandPadForm(entry)));
+    actions.appendChild(makeMini('×', 'Delete command (Del)', () => deleteSelectedCommandWithConfirm(entry)));
     card.appendChild(actions);
-    return card;
+
+    nodes.push(card);
   });
 
-  commandPadListEl.replaceChildren(...els);
+  commandPadListEl.replaceChildren(...nodes);
+  updateCommandPadPreview();
 }
 
 let commandPadTookFocus = false;
@@ -6641,9 +6808,8 @@ function closeCommandPadModal() {
 }
 
 document.getElementById('cmd-pad-close')?.addEventListener('click', closeCommandPadModal);
-document.getElementById('cmd-pad-cancel')?.addEventListener('click', closeCommandPadModal);
 document.getElementById('cmd-pad-new-btn')?.addEventListener('click', () => {
-  const prefill = chatOpen ? chatInput.value.trim() : '';
+  const prefill = (commandPadSearchEl?.value || '').trim() || (chatOpen ? chatInput.value.trim() : '');
   openCommandPadForm(null, prefill);
 });
 document.getElementById('cmd-pad-form-cancel')?.addEventListener('click', closeCommandPadForm);
@@ -6672,6 +6838,44 @@ commandPadSearchEl?.addEventListener('input', (e) => {
   renderCommandPadList(e.target.value || '');
 });
 commandPadSearchEl?.addEventListener('keydown', (e) => {
+  const searchVal = commandPadSearchEl?.value || '';
+
+  // Number keys 1..8 immediately copy & close when search is empty
+  if (
+    !e.ctrlKey && !e.altKey && !e.metaKey &&
+    !searchVal &&
+    /^[1-8]$/.test(e.key)
+  ) {
+    const idx = Number(e.key) - 1;
+    const row = commandPadItems[idx];
+    if (row) {
+      e.preventDefault();
+      e.stopPropagation();
+      copyCommandFromPad(row.entry || row);
+      return;
+    }
+  }
+
+  // Ctrl+P toggles pin on selected entry
+  if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === 'p') {
+    e.preventDefault();
+    e.stopPropagation();
+    const entry = getSelectedCommandEntry();
+    if (entry) togglePinForCommand(entry);
+    return;
+  }
+
+  // Delete / Backspace when search is empty deletes selected with confirmation
+  if ((e.key === 'Delete' || e.key === 'Backspace') && !searchVal) {
+    const entry = getSelectedCommandEntry();
+    if (entry) {
+      e.preventDefault();
+      e.stopPropagation();
+      deleteSelectedCommandWithConfirm(entry);
+      return;
+    }
+  }
+
   if (e.key === 'ArrowDown') {
     e.preventDefault();
     if (commandPadItems.length > 0) {
@@ -6684,12 +6888,19 @@ commandPadSearchEl?.addEventListener('keydown', (e) => {
       commandPadSelectedIdx = (commandPadSelectedIdx - 1 + commandPadItems.length) % commandPadItems.length;
       updateCommandPadSelectionHighlight();
     }
+  } else if (e.key === 'Enter' && e.shiftKey) {
+    e.preventDefault();
+    e.stopPropagation();
+    const entry = getSelectedCommandEntry();
+    if (entry) insertCommandIntoChat(entry);
   } else if (e.key === 'Enter') {
     e.preventDefault();
     e.stopPropagation();
-    const sel = commandPadItems[commandPadSelectedIdx];
-    if (sel?.command) {
-      copyCommandFromPad(sel.command);
+    const entry = getSelectedCommandEntry();
+    if (entry) {
+      copyCommandFromPad(entry);
+    } else if (searchVal.trim()) {
+      openCommandPadForm(null, searchVal.trim());
     }
   }
 });

@@ -128,7 +128,9 @@ const {
   addCommand,
   updateCommand,
   removeCommand,
-  searchCommands,
+  recordCommandUse,
+  toggleCommandPin,
+  searchCommandsFuzzy,
 } = require('./coding/commandPad');
 const {
   createDefaultCodingSettings,
@@ -6031,11 +6033,43 @@ function registerIpcHandlers() {
       return { ok: false, error: 'Search query must be a string.' };
     }
     const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
+    const result = searchCommandsFuzzy(lib, query || '', { limit: 8 });
     return {
       ok: true,
-      items: searchCommands(lib, query || ''),
-      total: lib.length,
+      items: result.items,
+      total: result.total,
+      remaining: result.remaining,
+      topTags: result.topTags,
+      libraryTotal: lib.length,
     };
+  });
+
+  ipcMain.handle('coding:record-command-use', (_event, id) => {
+    if (typeof id !== 'string' || !id.trim()) {
+      return { ok: false, error: 'Valid command id is required.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
+    const res = recordCommandUse(lib, id.trim(), Date.now());
+    if (!res.ok) {
+      return { ok: false, error: 'Command entry not found.' };
+    }
+    persistedState.commandLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, entry: res.entry };
+  });
+
+  ipcMain.handle('coding:toggle-command-pin', (_event, id) => {
+    if (typeof id !== 'string' || !id.trim()) {
+      return { ok: false, error: 'Valid command id is required.' };
+    }
+    const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
+    const res = toggleCommandPin(lib, id.trim());
+    if (!res.ok) {
+      return { ok: false, error: 'Command entry not found.' };
+    }
+    persistedState.commandLibrary = res.library;
+    flushSaveSync();
+    return { ok: true, entry: res.entry };
   });
 
   ipcMain.handle('coding:save-command', (_event, entryPayload) => {

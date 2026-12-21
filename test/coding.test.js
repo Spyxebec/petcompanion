@@ -51,7 +51,12 @@ const {
   addCommand,
   updateCommand,
   removeCommand,
+  recordCommandUse,
+  toggleCommandPin,
+  getTopTags,
+  searchCommandsFuzzy,
   searchCommands,
+  mapNumberKeyToIndex,
   parseCmdSlashCommand,
 } = require('../coding/commandPad');
 const {
@@ -999,6 +1004,100 @@ test('commandPad: /cmd parsing, settings validation, hotkey gating, and regressi
   assert.equal(/child_process|exec\(|spawn\(/i.test(cmdPadSrc), false);
   const html = fs.readFileSync(path.join(__dirname, '..', 'index.html'), 'utf8');
   assert.match(html, /id="command-pad-modal"/);
-  assert.match(html, /Saved commands are stored locally as plaintext/i);
-  assert.match(html, /never auto-executes/i);
+  assert.match(html, /Enter copy · Shift\+Enter insert · Ctrl\+P pin · Del delete · Esc close/);
+});
+
+test('commandPad: fuzzy search, ranking, frecency, pin, tags AND-match, highlight ranges, number keys', () => {
+  const lib = [
+    { id: 'c1', title: 'Git Status', command: 'git status', tags: ['git', 'info'], pinned: false, useCount: 1, lastUsedAt: 1000, updatedAt: 1000 },
+    { id: 'c2', title: 'Docker PS', command: 'docker ps -a', tags: ['docker', 'ops'], pinned: false, useCount: 3, lastUsedAt: 2000, updatedAt: 2000 },
+    { id: 'c3', title: 'gs', command: 'git show --stat', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 500 },
+    { id: 'c4', title: 'Git Stash', command: 'git stash pop', tags: ['git', 'ops'], pinned: true, useCount: 2, lastUsedAt: 3000, updatedAt: 3000 },
+    { id: 'c5', title: 'NPM Test', command: 'npm test', tags: ['node', 'test'], pinned: false, useCount: 5, lastUsedAt: 4000, updatedAt: 4000 },
+    { id: 'c6', title: 'Git Log', command: 'git log -n 10 --oneline', tags: ['git', 'info'], pinned: false, useCount: 2, lastUsedAt: 1500, updatedAt: 1500 },
+    { id: 'c7', title: 'List Files', command: 'ls -la', tags: ['shell'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 100 },
+    { id: 'c8', title: 'Docker Logs', command: 'docker logs -f app', tags: ['docker', 'ops'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 200 },
+    { id: 'c9', title: 'Git Diff', command: 'git diff --stat', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 300 },
+    { id: 'c10', title: 'Git Branch', command: 'git branch -a', tags: ['git'], pinned: false, useCount: 0, lastUsedAt: 0, updatedAt: 400 },
+  ];
+
+  // "gs" matches exact title 'gs' (c3) over fuzzy 'git status' (c1), but pinned 'Git Stash' (c4) leads pinned section
+  const gsRes = searchCommandsFuzzy(lib, 'gs');
+  assert.ok(gsRes.items.some((r) => r.entry.id === 'c1'));
+  assert.equal(gsRes.items[0].entry.id, 'c4'); // pinned matches 'g' + 's'
+  const unpinnedGs = gsRes.items.filter((r) => !r.entry.pinned);
+  assert.equal(unpinnedGs[0].entry.id, 'c3'); // exact title outranks fuzzy
+
+  // "gst" matches git status / git stash
+  const gstRes = searchCommandsFuzzy(lib, 'gst');
+  assert.ok(gstRes.items.some((r) => r.entry.id === 'c1'));
+
+  // "dps" matches docker ps
+  const dpsRes = searchCommandsFuzzy(lib, 'dps');
+  assert.equal(dpsRes.items[0].entry.id, 'c2');
+
+  // "git status" ranks Git Status first
+  const exactRes = searchCommandsFuzzy(lib, 'git status');
+  assert.equal(exactRes.items[0].entry.id, 'c1');
+
+  // Highlight ranges are valid non-empty bounds
+  for (const row of dpsRes.items) {
+    for (const [s, e] of row.titleRanges) {
+      assert.ok(s >= 0 && e > s && e <= row.entry.title.length);
+    }
+    for (const [s, e] of row.commandRanges) {
+      assert.ok(s >= 0 && e > s && e <= row.entry.command.length);
+    }
+  }
+
+  // Empty query: pinned first, then recent, then frequent, capped at 8, reports total & remaining
+  const emptyRes = searchCommandsFuzzy(lib, '', { limit: 8 });
+  assert.equal(emptyRes.items.length, 8);
+  assert.equal(emptyRes.total, 10);
+  assert.equal(emptyRes.remaining, 2);
+  assert.equal(emptyRes.items[0].section, 'pinned');
+  assert.equal(emptyRes.items[0].entry.id, 'c4');
+  assert.equal(emptyRes.items[1].section, 'recent');
+
+  // Tags AND-match (#git #ops -> only c4)
+  const tagAnd = searchCommandsFuzzy(lib, '#git #ops');
+  assert.equal(tagAnd.total, 1);
+  assert.equal(tagAnd.items[0].entry.id, 'c4');
+
+  // Top tags capped to 6
+  const topTags = getTopTags(lib, 6);
+  assert.equal(topTags[0], 'git');
+  assert.ok(topTags.length <= 6);
+
+  // Number key mapping 1..8 -> 0..7
+  assert.equal(mapNumberKeyToIndex('1', 8), 0);
+  assert.equal(mapNumberKeyToIndex('8', 8), 7);
+  assert.equal(mapNumberKeyToIndex('8', 5), -1);
+  assert.equal(mapNumberKeyToIndex('0', 8), -1);
+  assert.equal(mapNumberKeyToIndex('9', 8), -1);
+  assert.equal(mapNumberKeyToIndex('a', 8), -1);
+
+  // Pin toggle & frecency increment
+  const pinned = toggleCommandPin(lib, 'c1');
+  assert.equal(pinned.ok, true);
+  assert.equal(pinned.entry.pinned, true);
+  const used = recordCommandUse(pinned.library, 'c1', 99999);
+  assert.equal(used.ok, true);
+  assert.equal(used.entry.useCount, 2);
+  assert.equal(used.entry.lastUsedAt, 99999);
+
+  // No-match returns 0 items cleanly (UI shows save-as-new prompt prefilled with query)
+  const noMatch = searchCommandsFuzzy(lib, 'zzzz-no-such-cmd');
+  assert.equal(noMatch.items.length, 0);
+  assert.equal(noMatch.total, 0);
+  assert.equal(noMatch.remaining, 0);
+
+  // Tie-break by frecency (useCount desc, then lastUsedAt desc)
+  const tieLib = [
+    { id: 't1', title: 'Alpha', command: 'echo 1', tags: [], pinned: false, useCount: 1, lastUsedAt: 100, updatedAt: 100 },
+    { id: 't2', title: 'Alpha', command: 'echo 2', tags: [], pinned: false, useCount: 5, lastUsedAt: 50, updatedAt: 50 },
+    { id: 't3', title: 'Alpha', command: 'echo 3', tags: [], pinned: false, useCount: 5, lastUsedAt: 200, updatedAt: 200 },
+  ];
+  const tieRes = searchCommandsFuzzy(tieLib, 'alpha');
+  assert.deepEqual(tieRes.items.map((r) => r.entry.id), ['t3', 't2', 't1']);
 });

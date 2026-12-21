@@ -126,6 +126,8 @@ contextBridge.exposeInMainWorld('petAPI', {
   saveCommand: (entry) => ipcRenderer.invoke('coding:save-command', entry),
   updateCommand: (id, patch) => ipcRenderer.invoke('coding:update-command', { id, patch }),
   deleteCommand: (id) => ipcRenderer.invoke('coding:delete-command', id),
+  recordCommandUse: (id) => ipcRenderer.invoke('coding:record-command-use', id),
+  toggleCommandPin: (id) => ipcRenderer.invoke('coding:toggle-command-pin', id),
   openCommandPalette: (query) => ipcRenderer.invoke('coding:open-command-palette', query),
   explainCommand: (payload) => ipcRenderer.invoke('coding:explain-command', payload),
   getLastCodingDecision: () => ipcRenderer.invoke('coding:get-last-decision'),
