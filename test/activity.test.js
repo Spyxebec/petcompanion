@@ -373,3 +373,159 @@ test('CyberCatModel measure() exposes anchors, setTargets/update() are continuou
     m1.draw(mockCtx, { x: 100, y: 240, scale: 0.32, facing: -1 });
   }
 });
+
+const fs = require('node:fs');
+const path = require('node:path');
+const {
+  isTextEditorApp,
+  buildCaretExclusionZone,
+  toLocalRect,
+  chooseRetreatTarget,
+  evaluateCaretAvoidance,
+  zonesApproximatelyEqual,
+} = require('../awareness/caretAvoidance');
+
+test('caretAvoidance: rejects cursor/self/empty rects, anchors to valid Win32 rcCaret', () => {
+  assert.equal(isTextEditorApp('notepad.exe'), true);
+  assert.equal(isTextEditorApp('Code'), true);
+  assert.equal(isTextEditorApp('mspaint.exe'), false);
+
+  // Explicitly refuses cursor-based exclusion zones
+  assert.equal(
+    buildCaretExclusionZone({
+      hasCaret: true,
+      source: 'cursor',
+      caretRect: { left: 500, top: 400, right: 502, bottom: 420 },
+    }),
+    null,
+  );
+  // Ignores our own Electron app process
+  assert.equal(
+    buildCaretExclusionZone({
+      isSelf: true,
+      hasCaret: true,
+      caretRect: { left: 500, top: 400, right: 502, bottom: 420 },
+    }),
+    null,
+  );
+  // No caret -> null even in a text editor (never falls back to mouse)
+  assert.equal(
+    buildCaretExclusionZone({
+      hasCaret: false,
+      app: 'code.exe',
+      caretRect: null,
+      fgRect: { left: 0, top: 0, right: 1200, bottom: 800 },
+    }),
+    null,
+  );
+  // Rejects degenerate zero rect or absurdly tall rect
+  assert.equal(
+    buildCaretExclusionZone({ hasCaret: true, caretRect: { left: 0, top: 0, right: 0, bottom: 0 } }),
+    null,
+  );
+  assert.equal(
+    buildCaretExclusionZone({ hasCaret: true, caretRect: { left: 100, top: 100, right: 102, bottom: 500 } }),
+    null,
+  );
+
+  // Valid rcCaret builds a typing-line band clamped to fgRect
+  const zone = buildCaretExclusionZone({
+    hasCaret: true,
+    app: 'notepad.exe',
+    caretRect: { left: 300, top: 400, right: 302, bottom: 418 },
+    fgRect: { left: 200, top: 100, right: 800, bottom: 700 },
+  });
+  assert.ok(zone);
+  assert.equal(zone.source, 'caret');
+  assert.equal(zone.left, 200);
+  assert.equal(zone.right, 522);
+  assert.equal(zone.top, 382);
+  assert.equal(zone.bottom, 436);
+
+  const local = toLocalRect(zone, { x: 100, y: 120 });
+  assert.deepEqual(local, { left: 100, top: 262, right: 422, bottom: 316, source: 'caret' });
+  assert.equal(zonesApproximatelyEqual(local, { ...local, left: local.left + 2 }), true);
+  assert.equal(zonesApproximatelyEqual(local, { ...local, left: local.left + 20 }), false);
+});
+
+test('caretAvoidance: retreats up-left/up-right above caret line, respects toggle and cooldown', () => {
+  const bounds = { minX: 40, maxX: 392, minY: 40, maxY: 392 };
+  const zone = { left: 80, top: 260, right: 440, bottom: 316, source: 'caret' };
+  const petOnLine = { x: 200, y: 230, width: 88, height: 88 };
+
+  // Toggle OFF -> never retreats
+  assert.deepEqual(
+    evaluateCaretAvoidance({ enabled: false, petRect: petOnLine, caretZoneLocal: zone, bounds, nowMs: 5000 }),
+    { shouldRetreat: false, reason: 'disabled', target: null },
+  );
+
+  // Cursor source -> explicitly ignored even when enabled
+  assert.deepEqual(
+    evaluateCaretAvoidance({
+      enabled: true,
+      petRect: petOnLine,
+      caretZoneLocal: { ...zone, source: 'cursor' },
+      bounds,
+      nowMs: 5000,
+    }),
+    { shouldRetreat: false, reason: 'cursor-ignored', target: null },
+  );
+
+  // No overlap -> stays put
+  assert.equal(
+    evaluateCaretAvoidance({
+      enabled: true,
+      petRect: { x: 200, y: 80, width: 88, height: 88 },
+      caretZoneLocal: zone,
+      bounds,
+      nowMs: 5000,
+    }).shouldRetreat,
+    false,
+  );
+
+  // Inside cooldown -> stays put (no bouncing)
+  assert.equal(
+    evaluateCaretAvoidance({
+      enabled: true,
+      petRect: petOnLine,
+      caretZoneLocal: zone,
+      bounds,
+      nowMs: 5000,
+      lastRetreatAt: 4500,
+      cooldownMs: 1200,
+    }).reason,
+    'cooldown',
+  );
+
+  // Valid overlap -> retreats up-left/up-right completely above zone.top
+  const res = evaluateCaretAvoidance({
+    enabled: true,
+    petRect: petOnLine,
+    caretZoneLocal: zone,
+    bounds,
+    nowMs: 5000,
+    lastRetreatAt: 0,
+  });
+  assert.equal(res.shouldRetreat, true);
+  assert.ok(res.target.dir === 'up-left' || res.target.dir === 'up-right');
+  assert.ok(res.target.y + petOnLine.height <= zone.top, 'Retreat target must exit above caret line');
+
+  // Pinned at left edge -> chooses up-right
+  const leftEdge = chooseRetreatTarget({ x: 40, y: 230, width: 88, height: 88 }, zone, bounds);
+  assert.equal(leftEdge.dir, 'up-right');
+  assert.ok(leftEdge.y + 88 <= zone.top);
+
+  // Pinned at right edge -> chooses up-left
+  const rightEdge = chooseRetreatTarget({ x: 392, y: 230, width: 88, height: 88 }, zone, bounds);
+  assert.equal(rightEdge.dir, 'up-left');
+  assert.ok(rightEdge.y + 88 <= zone.top);
+
+  // Tray toggle wiring check
+  const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');
+  const preloadSrc = fs.readFileSync(path.join(__dirname, '..', 'preload.js'), 'utf8');
+  const rendererSrc = fs.readFileSync(path.join(__dirname, '..', 'renderer.js'), 'utf8');
+  assert.match(mainSrc, /label:\s*'Avoid text cursor'/);
+  assert.match(mainSrc, /avoidTextCaret:\s*true/);
+  assert.match(preloadSrc, /onCaretZone:/);
+  assert.match(rendererSrc, /onCaretZone\?\.\(\(zone\)\s*=>/);
+});
