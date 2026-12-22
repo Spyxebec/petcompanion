@@ -40,7 +40,7 @@ Bolt runs **local Ollama first** and optionally falls back to Gemini when config
 
 ## Features
 
-- **Cybercat Companions (up to 2 pets):** Procedural Canvas 2D cyber-cat model (`models/cyberCat.js`) with continuous animations, time-of-day sleep/walk rhythms, 5 evolving personality traits (`chatty`, `clingy`, `grumpy`, `curious`, `chill`), and stats (`energy`, `hunger`, `mood`).
+- **Cybercat Companions:** Procedural Canvas 2D cyber-cat model (`models/cyberCat.js`) with continuous animations, time-of-day sleep/walk rhythms, 5 evolving personality traits (`chatty`, `clingy`, `grumpy`, `curious`, `chill`), and stats (`energy`, `hunger`, `mood`).
 - **Tactile Interactions:**
   - **Feed Fish Snack (`Ctrl+Alt+S`):** Spawns a draggable fish snack; drop it near a pet to feed it (`hunger`, `mood`, `energy` boost).
   - **Petting & Dragging:** Rapid horizontal strokes pet the cyber-cat; dragging moves the window (1 pet) or repositions a pet within the territory (2 pets).
