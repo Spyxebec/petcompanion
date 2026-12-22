@@ -16,6 +16,20 @@ public static class PetWinApi {
   [StructLayout(LayoutKind.Sequential)]
   public struct RECT { public int Left; public int Top; public int Right; public int Bottom; }
   [StructLayout(LayoutKind.Sequential)]
+  public struct POINT { public int X; public int Y; }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct GUITHREADINFO {
+    public uint cbSize;
+    public uint flags;
+    public IntPtr hwndActive;
+    public IntPtr hwndFocus;
+    public IntPtr hwndCapture;
+    public IntPtr hwndMenuOwner;
+    public IntPtr hwndMoveSize;
+    public IntPtr hwndCaret;
+    public RECT rcCaret;
+  }
+  [StructLayout(LayoutKind.Sequential)]
   public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
   [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
   [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr hWnd, StringBuilder lpString, int nMaxCount);
@@ -24,6 +38,8 @@ public static class PetWinApi {
   [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr hWnd, out RECT lpRect);
   [DllImport("user32.dll")] public static extern int GetWindowLong(IntPtr hWnd, int nIndex);
   [DllImport("user32.dll")] public static extern bool GetLastInputInfo(ref LASTINPUTINFO plii);
+  [DllImport("user32.dll")] public static extern bool GetGUIThreadInfo(uint idThread, ref GUITHREADINFO lpgui);
+  [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr hWnd, ref POINT lpPoint);
 }
 "@
 function Get-PetSample {
@@ -95,6 +111,54 @@ function Get-PetSample {
   }
   return ($obj | ConvertTo-Json -Compress)
 }
+function Get-PetCaret {
+  $fg = [PetWinApi]::GetForegroundWindow()
+  $fgPid = [uint32]0
+  $app = $null
+  $hasCaret = $false
+  $caretRect = $null
+  $fgRect = $null
+  if ($fg -ne [IntPtr]::Zero) {
+    $tid = [PetWinApi]::GetWindowThreadProcessId($fg, [ref]$fgPid)
+    if ($fgPid -gt 0) {
+      $proc = Get-Process -Id $fgPid -ErrorAction SilentlyContinue
+      if ($proc) { $app = $proc.ProcessName }
+    }
+    $wr = New-Object PetWinApi+RECT
+    if ([PetWinApi]::GetWindowRect($fg, [ref]$wr)) {
+      $fgRect = [ordered]@{ left = $wr.Left; top = $wr.Top; right = $wr.Right; bottom = $wr.Bottom }
+    }
+    $gti = New-Object PetWinApi+GUITHREADINFO
+    $gti.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($gti)
+    if ($tid -gt 0 -and [PetWinApi]::GetGUIThreadInfo($tid, [ref]$gti)) {
+      if ($gti.hwndCaret -ne [IntPtr]::Zero) {
+        $pt1 = New-Object PetWinApi+POINT
+        $pt1.X = $gti.rcCaret.Left
+        $pt1.Y = $gti.rcCaret.Top
+        $pt2 = New-Object PetWinApi+POINT
+        $pt2.X = $gti.rcCaret.Right
+        $pt2.Y = $gti.rcCaret.Bottom
+        if ([PetWinApi]::ClientToScreen($gti.hwndCaret, [ref]$pt1) -and [PetWinApi]::ClientToScreen($gti.hwndCaret, [ref]$pt2)) {
+          $h = $pt2.Y - $pt1.Y
+          if ($h -ge 2 -and $h -le 120) {
+            $hasCaret = $true
+            $caretRect = [ordered]@{ left = $pt1.X; top = $pt1.Y; right = $pt2.X; bottom = $pt2.Y }
+          }
+        }
+      }
+    }
+  }
+  $obj = [ordered]@{
+    ts = [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds()
+    pid = [int]$fgPid
+    app = $app
+    hasCaret = $hasCaret
+    caretRect = $caretRect
+    fgRect = $fgRect
+    source = if ($hasCaret) { 'caret' } else { 'none' }
+  }
+  return ($obj | ConvertTo-Json -Compress)
+}
 Write-Output '{"ready":true}'
 while ($true) {
   $line = [Console]::In.ReadLine()
@@ -106,6 +170,13 @@ while ($true) {
       Write-Output (Get-PetSample)
     } catch {
       Write-Output '{"ts":0,"app":null,"title":null,"idleSec":0,"fullscreen":null,"meeting":false,"confidence":"low"}'
+    }
+  }
+  if ($cmd -eq 'CARET') {
+    try {
+      Write-Output (Get-PetCaret)
+    } catch {
+      Write-Output '{"ts":0,"pid":0,"app":null,"hasCaret":false,"caretRect":null,"fgRect":null,"source":"none"}'
     }
   }
 }
@@ -289,6 +360,33 @@ class PersistentPowerShellHost {
         onBattery: false,
         batteryPct: null,
         confidence: 'low',
+      };
+    }
+  }
+
+  async sampleCaret() {
+    if (process.platform !== 'win32') {
+      return {
+        ts: Date.now(),
+        pid: 0,
+        app: null,
+        hasCaret: false,
+        caretRect: null,
+        fgRect: null,
+        source: 'none',
+      };
+    }
+    try {
+      return await this._sendCommand('CARET');
+    } catch {
+      return {
+        ts: Date.now(),
+        pid: 0,
+        app: null,
+        hasCaret: false,
+        caretRect: null,
+        fgRect: null,
+        source: 'none',
       };
     }
   }

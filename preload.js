@@ -41,6 +41,11 @@ contextBridge.exposeInMainWorld('petAPI', {
     ipcRenderer.on('pet:territory-bounds', listener);
     return () => ipcRenderer.removeListener('pet:territory-bounds', listener);
   },
+  onCaretZone: (callback) => {
+    const listener = (_event, zone) => callback(zone);
+    ipcRenderer.on('pet:caret-zone', listener);
+    return () => ipcRenderer.removeListener('pet:caret-zone', listener);
+  },
   onAwareness: (callback) => {
     const listener = (_event, payload) => callback(payload);
     ipcRenderer.on('pet:awareness', listener);

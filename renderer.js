@@ -129,6 +129,8 @@ function createRuntimePet(saved = {}, index = 0) {
     lastWakeAt: typeof saved.lastWakeAt === 'number' ? saved.lastWakeAt : null,
     lastWakeSyncMs: 0,
     eatAnim: { active: false, phase: 'notice', elapsedMs: 0, chewed: false },
+    retreatAnim: null,
+    lastCaretRetreatAt: 0,
     refuseHeadShakeMs: 0,
     petHoldUntil: 0,
     petRockAngle: 0,
@@ -207,8 +209,12 @@ let petSettings = {
   muted: false,
   proactiveEnabled: true,
   awarenessEnabled: true,
+  avoidTextCaret: true,
   reducedMotion: false,
 };
+// Active text-caret exclusion zone in local window coordinates (in-memory only, never logged/persisted).
+// Strictly excludes mouse pointer coordinates.
+let activeCaretZone = null;
 
 let currentEyeBrightness = 1;
 let currentFullscreenDim = 1;
@@ -602,7 +608,17 @@ function pickRandomTarget(pet) {
   let tx = randomBetween(minX, maxX);
   let ty = randomBetween(minY, maxY);
 
-  for (let i = 0; i < 4 && Math.hypot(tx - pet.x, ty - pet.y) < 40; i += 1) {
+  for (let i = 0; i < 6; i += 1) {
+    const tooClose = Math.hypot(tx - pet.x, ty - pet.y) < 40;
+    const hitsCaret =
+      petSettings.avoidTextCaret !== false &&
+      activeCaretZone &&
+      activeCaretZone.source !== 'cursor' &&
+      tx < activeCaretZone.right &&
+      tx + pet.width > activeCaretZone.left &&
+      ty < activeCaretZone.bottom &&
+      ty + pet.height > activeCaretZone.top;
+    if (!tooClose && !hitsCaret) break;
     tx = randomBetween(minX, maxX);
     ty = randomBetween(minY, maxY);
   }
@@ -3701,6 +3717,112 @@ function updateSnackPhysics(dtMs) {
   }
 }
 
+function chooseCaretRetreatTarget(pet, zoneLocal, bounds, margin = 12, diagX = 48) {
+  const { minX, maxX, minY, maxY } = bounds;
+  const clampX = (x) => Math.min(maxX, Math.max(minX, x));
+  const clampY = (y) => Math.min(maxY, Math.max(minY, y));
+
+  const petCenterX = pet.x + pet.width / 2;
+  const zoneCenterX = (zoneLocal.left + zoneLocal.right) / 2;
+  const clampedY = clampY(zoneLocal.top - pet.height - margin);
+
+  const candidates = [
+    { dir: 'up-left', x: clampX(pet.x - diagX), y: clampedY },
+    { dir: 'up-right', x: clampX(pet.x + diagX), y: clampedY },
+    { dir: 'up', x: clampX(pet.x), y: clampedY },
+  ];
+
+  let best = candidates[0];
+  let bestScore = -Infinity;
+  for (const c of candidates) {
+    const isClearAbove = c.y + pet.height <= zoneLocal.top;
+    const movedUpPx = Math.max(0, pet.y - c.y);
+    const movedX = Math.abs(c.x - pet.x);
+    const dist = Math.hypot(c.x - pet.x, c.y - pet.y);
+    let score = (isClearAbove ? 1000 : -400) + movedUpPx * 3 - dist * 0.25;
+    if (c.dir !== 'up' && movedX >= 18) score += 120;
+    if (Math.abs(c.x + pet.width / 2 - zoneCenterX) > Math.abs(petCenterX - zoneCenterX)) {
+      score += 20;
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      best = c;
+    }
+  }
+  return { x: Math.round(best.x), y: Math.round(best.y), dir: best.dir };
+}
+
+function updatePetCaretAvoidance(pet, dtMs, nowMs) {
+  if (petSettings.avoidTextCaret === false) {
+    pet.retreatAnim = null;
+    return false;
+  }
+
+  // Advance active smooth glide (~400ms ease-out cubic)
+  if (pet.retreatAnim) {
+    const anim = pet.retreatAnim;
+    anim.elapsedMs += dtMs;
+    const t = Math.min(1, anim.elapsedMs / anim.durationMs);
+    const eased = 1 - Math.pow(1 - t, 3);
+    pet.x = anim.startX + (anim.targetX - anim.startX) * eased;
+    pet.y = anim.startY + (anim.targetY - anim.startY) * eased;
+    clampPetToBounds(pet);
+    if (t >= 1) {
+      pet.retreatAnim = null;
+      if (pet.current === 'walk') {
+        setState(pet, 'idle');
+      }
+    }
+    return true;
+  }
+
+  // Trigger ONLY on active text caret / typing-line zone — never on mouse hover/cursor
+  if (!activeCaretZone || activeCaretZone.source === 'cursor') return false;
+  if (miniGame.open || (chatOpen && activeChatPetId === pet.id)) return false;
+  if (['carried', 'eating', 'petted', 'chat'].includes(pet.current)) return false;
+
+  const overlaps =
+    pet.x < activeCaretZone.right &&
+    pet.x + pet.width > activeCaretZone.left &&
+    pet.y < activeCaretZone.bottom &&
+    pet.y + pet.height > activeCaretZone.top;
+  if (!overlaps) return false;
+
+  if (pet.lastCaretRetreatAt > 0 && nowMs - pet.lastCaretRetreatAt < 1200) {
+    return false;
+  }
+
+  const bounds = getBounds(pet.width, pet.height);
+  const target = chooseCaretRetreatTarget(pet, activeCaretZone, bounds);
+  if (Math.hypot(target.x - pet.x, target.y - pet.y) < 4) return false;
+
+  pet.lastCaretRetreatAt = nowMs;
+  pet.targetX = null;
+  pet.targetY = null;
+  pet.goingToSleep = false;
+  if (Math.abs(target.x - pet.x) > 0.5) {
+    pet.facing = target.x >= pet.x ? 1 : -1;
+  }
+
+  if (petSettings.reducedMotion) {
+    pet.x = target.x;
+    pet.y = target.y;
+    clampPetToBounds(pet);
+    if (pet.current === 'walk') setState(pet, 'idle');
+    return false;
+  }
+
+  pet.retreatAnim = {
+    startX: pet.x,
+    startY: pet.y,
+    targetX: target.x,
+    targetY: target.y,
+    elapsedMs: 0,
+    durationMs: 400,
+  };
+  return true;
+}
+
 function updatePetStateMachine(pet, dtMs, nowMs) {
   if (pet.refuseHeadShakeMs > 0) {
     pet.refuseHeadShakeMs = Math.max(0, pet.refuseHeadShakeMs - dtMs);
@@ -3709,7 +3831,14 @@ function updatePetStateMachine(pet, dtMs, nowMs) {
   const isDraggingThisPet =
     pet.current === 'carried' || (activeDrag?.kind === 'pet' && activeDrag.petId === pet.id);
   if (isDraggingThisPet) {
+    pet.retreatAnim = null;
     states.carried.update(pet, dtMs);
+    return;
+  }
+
+  if (updatePetCaretAvoidance(pet, dtMs, nowMs)) {
+    updateZParticles(pet, dtMs);
+    updateHungerThought(pet, dtMs);
     return;
   }
 
@@ -3994,7 +4123,8 @@ function isAnyPetAnimating(nowMs = performance.now()) {
       p.model?.isTransitioning?.() ||
       p.zParticles.length > 0 ||
       p.squashT > 0 ||
-      p.refuseHeadShakeMs > 0
+      p.refuseHeadShakeMs > 0 ||
+      p.retreatAnim !== null
     ) {
       return true;
     }
@@ -5268,6 +5398,12 @@ window.petAPI.onSettings((settings) => {
       queuedProactiveEvent = null;
       dismissProactiveBubble({ outcomeDismissed: false, immediate: true });
     }
+    if (petSettings.avoidTextCaret === false) {
+      activeCaretZone = null;
+      for (const p of runtimePets) {
+        p.retreatAnim = null;
+      }
+    }
     if (petSettings.awarenessEnabled === false) {
       applyAwarenessState(
         {
@@ -5292,6 +5428,14 @@ window.petAPI.onAwareness((payload) => {
 
 window.petAPI.onMeetingEnded(() => {
   meetingGroggyUntil = Date.now() + CONFIG.meetingGroggyMs;
+});
+
+window.petAPI?.onCaretZone?.((zone) => {
+  if (petSettings.avoidTextCaret === false || !zone || zone.source === 'cursor') {
+    activeCaretZone = null;
+    return;
+  }
+  activeCaretZone = zone;
 });
 
 window.petAPI.onTerritoryBounds((bounds) => {
@@ -6712,7 +6856,10 @@ async function renderCommandPadList(query = '', { preserveId = null } = {}) {
 
     const idxBadge = document.createElement('span');
     idxBadge.className = 'cmd-pad-idx';
-    idxBadge.textContent = String(idx + 1);
+    idxBadge.textContent = idx < 8 ? String(idx + 1) : '·';
+    if (idx >= 8) {
+      idxBadge.style.opacity = '0.4';
+    }
     card.appendChild(idxBadge);
 
     const pinBtn = document.createElement('button');
@@ -6808,6 +6955,14 @@ function closeCommandPadModal() {
 }
 
 document.getElementById('cmd-pad-close')?.addEventListener('click', closeCommandPadModal);
+let commandPadScrollTimer = null;
+commandPadListEl?.addEventListener('scroll', () => {
+  commandPadListEl.classList.add('is-scrolling');
+  clearTimeout(commandPadScrollTimer);
+  commandPadScrollTimer = setTimeout(() => {
+    commandPadListEl.classList.remove('is-scrolling');
+  }, 600);
+}, { passive: true });
 document.getElementById('cmd-pad-new-btn')?.addEventListener('click', () => {
   const prefill = (commandPadSearchEl?.value || '').trim() || (chatOpen ? chatInput.value.trim() : '');
   openCommandPadForm(null, prefill);

@@ -92,6 +92,12 @@ const { execFile } = require('child_process');
 const { createDiagnosticsCollector } = require('./diagnostics/collector');
 const { PersistentPowerShellHost } = require('./awareness/ps-host');
 const {
+  buildCaretExclusionZone,
+  toLocalRect,
+  rectsOverlap,
+  zonesApproximatelyEqual,
+} = require('./awareness/caretAvoidance');
+const {
   createDefaultActivityAwareness,
   sanitizeActivityAwareness,
   validateActivitySettingsPatch,
@@ -671,6 +677,7 @@ function createDefaultState(now = Date.now()) {
       sleepHours: { start: 22, end: 7 },
       proactiveEnabled: true,
       awarenessEnabled: true,
+      avoidTextCaret: true,
       reducedMotion: false,
       llm: {
         model: LLM_CONFIG.ollamaModel,
@@ -815,6 +822,10 @@ function sanitizeState(raw, now = Date.now()) {
         typeof settings.awarenessEnabled === 'boolean'
           ? settings.awarenessEnabled
           : defaults.settings.awarenessEnabled,
+      avoidTextCaret:
+        typeof settings.avoidTextCaret === 'boolean'
+          ? settings.avoidTextCaret
+          : defaults.settings.avoidTextCaret,
       reducedMotion:
         typeof settings.reducedMotion === 'boolean'
           ? settings.reducedMotion
@@ -1253,6 +1264,9 @@ function mergeStateDiff(diff) {
         : {}),
       ...(typeof s.awarenessEnabled === 'boolean'
         ? { awarenessEnabled: s.awarenessEnabled }
+        : {}),
+      ...(typeof s.avoidTextCaret === 'boolean'
+        ? { avoidTextCaret: s.avoidTextCaret }
         : {}),
       ...(typeof s.reducedMotion === 'boolean'
         ? { reducedMotion: s.reducedMotion }
@@ -4337,6 +4351,109 @@ function popupMenuWithDismiss(menu, { fromTray = false } = {}) {
   });
 }
 
+const CARET_POLL_INTERVAL_MS = 800;
+let caretPollTimer = null;
+let caretPollInFlight = false;
+let lastSentCaretZone = null;
+
+function emitCaretZone(zone, { forceSend = false } = {}) {
+  if (!forceSend && zonesApproximatelyEqual(lastSentCaretZone, zone)) return;
+  lastSentCaretZone = zone;
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pet:caret-zone', zone);
+  }
+}
+
+function stopCaretPolling() {
+  if (caretPollTimer !== null) {
+    clearInterval(caretPollTimer);
+    caretPollTimer = null;
+  }
+  emitCaretZone(null);
+}
+
+async function pollCaretOnce({ forceSend = false } = {}) {
+  if (
+    process.platform !== 'win32' ||
+    caretPollInFlight ||
+    suspendedAt !== null ||
+    persistedState?.settings?.avoidTextCaret === false ||
+    !mainWindow ||
+    mainWindow.isDestroyed() ||
+    !mainWindow.isVisible()
+  ) {
+    return;
+  }
+  caretPollInFlight = true;
+  try {
+    if (!psHost) {
+      psHost = new PersistentPowerShellHost({
+        onSpawn: () => diagnosticsCollector?.recordProbeRun(),
+      });
+    }
+    const sample = await psHost.sampleCaret();
+    if (
+      suspendedAt !== null ||
+      persistedState?.settings?.avoidTextCaret === false ||
+      !mainWindow ||
+      mainWindow.isDestroyed() ||
+      !mainWindow.isVisible()
+    ) {
+      emitCaretZone(null);
+      return;
+    }
+
+    const isSelf = Number(sample?.pid) === process.pid;
+    const screenZone = buildCaretExclusionZone({
+      ...sample,
+      isSelf,
+    });
+    if (!screenZone) {
+      emitCaretZone(null, { forceSend });
+      return;
+    }
+
+    const [winX, winY] = mainWindow.getPosition();
+    const winScreenRect = {
+      left: winX,
+      top: winY,
+      right: winX + WINDOW_SIZE,
+      bottom: winY + WINDOW_SIZE,
+    };
+    if (!rectsOverlap(winScreenRect, screenZone)) {
+      emitCaretZone(null, { forceSend });
+      return;
+    }
+    const localZone = toLocalRect(screenZone, { x: winX, y: winY });
+    emitCaretZone(localZone, { forceSend });
+  } catch {
+    // Keep silent on transient probe failures; never log caret coordinates.
+  } finally {
+    caretPollInFlight = false;
+  }
+}
+
+function syncCaretPolling({ immediate = false } = {}) {
+  const shouldRun =
+    process.platform === 'win32' &&
+    suspendedAt === null &&
+    persistedState?.settings?.avoidTextCaret !== false &&
+    Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
+
+  if (!shouldRun) {
+    stopCaretPolling();
+    return;
+  }
+  if (caretPollTimer === null) {
+    caretPollTimer = setInterval(() => {
+      pollCaretOnce();
+    }, CARET_POLL_INTERVAL_MS);
+  }
+  if (immediate) {
+    pollCaretOnce({ forceSend: true });
+  }
+}
+
 function showWindowFromTray({ focus = false } = {}) {
   if (!mainWindow || mainWindow.isDestroyed()) return;
   if (focus) {
@@ -4352,6 +4469,7 @@ function showWindowFromTray({ focus = false } = {}) {
       mainWindow.showInactive();
     }
     mainWindow.webContents.send('pet:visibility', true);
+    syncCaretPolling({ immediate: true });
   } else if (focus && !mainWindow.isFocused()) {
     mainWindow.focus();
   }
@@ -4362,6 +4480,7 @@ function hideWindowToTray() {
   if (mainWindow.isVisible()) {
     mainWindow.hide();
     mainWindow.webContents.send('pet:visibility', false);
+    stopCaretPolling();
   }
 }
 
@@ -4593,6 +4712,24 @@ function buildTrayMenu(contextPetId = null) {
           reducedMotion: Boolean(menuItem.checked),
         };
         flushSaveSync();
+        if (mainWindow && !mainWindow.isDestroyed()) {
+          mainWindow.webContents.send('pet:settings', persistedState.settings);
+        }
+      },
+    },
+    {
+      label: 'Avoid text cursor',
+      type: 'checkbox',
+      checked: persistedState?.settings?.avoidTextCaret !== false,
+      click: (menuItem) => {
+        if (!persistedState) return;
+        const enabled = Boolean(menuItem.checked);
+        persistedState.settings = {
+          ...persistedState.settings,
+          avoidTextCaret: enabled,
+        };
+        flushSaveSync();
+        syncCaretPolling({ immediate: enabled });
         if (mainWindow && !mainWindow.isDestroyed()) {
           mainWindow.webContents.send('pet:settings', persistedState.settings);
         }
@@ -4879,6 +5016,7 @@ function bringBoltBack() {
   }
   showWindowFromTray();
   sendVisibleBounds();
+  pollCaretOnce({ forceSend: true });
 }
 
 function resolveInitialWindowPosition() {
@@ -5153,6 +5291,7 @@ function registerIpcHandlers() {
       scheduleSave();
     }
     sendVisibleBounds();
+    pollCaretOnce({ forceSend: true });
   });
 
   ipcMain.on('pet:drag-cancel', () => {
@@ -6033,12 +6172,12 @@ function registerIpcHandlers() {
       return { ok: false, error: 'Search query must be a string.' };
     }
     const lib = sanitizeCommandLibrary(persistedState?.commandLibrary);
-    const result = searchCommandsFuzzy(lib, query || '', { limit: 8 });
+    const result = searchCommandsFuzzy(lib, query || '', { limit: 100 });
     return {
       ok: true,
       items: result.items,
       total: result.total,
-      remaining: result.remaining,
+      remaining: Math.max(0, result.total - 8),
       topTags: result.topTags,
       libraryTotal: lib.length,
     };
@@ -6251,6 +6390,7 @@ if (gotSingleInstanceLock) {
       awarenessRingBuffer.length = 0;
       codingStreakTicks = 0;
       activitySampler?.stop();
+      stopCaretPolling();
       activityAnalyzer.reset();
       pendingActivityEvents = [];
     });
@@ -6288,6 +6428,7 @@ if (gotSingleInstanceLock) {
       ) {
         activitySampler?.start();
       }
+      syncCaretPolling({ immediate: true });
     });
 
     registerIpcHandlers();
@@ -6315,6 +6456,7 @@ if (gotSingleInstanceLock) {
     });
 
     refreshCodingShortcuts();
+    syncCaretPolling({ immediate: true });
   });
 
   app.on('will-quit', () => {
@@ -6344,6 +6486,7 @@ if (gotSingleInstanceLock) {
     }
     activeStreams.clear();
     activitySampler?.stop();
+    stopCaretPolling();
     diagnosticsCollector?.stop();
     psHost?.dispose();
     flushSaveSync();
