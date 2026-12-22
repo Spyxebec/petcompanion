@@ -8,6 +8,8 @@ function buildInitScript() {
   return `
 $ErrorActionPreference = 'SilentlyContinue'
 Add-Type -AssemblyName System.Windows.Forms
+Add-Type -AssemblyName UIAutomationClient
+Add-Type -AssemblyName UIAutomationTypes
 Add-Type @"
 using System;
 using System.Runtime.InteropServices;
@@ -118,6 +120,8 @@ function Get-PetCaret {
   $hasCaret = $false
   $caretRect = $null
   $fgRect = $null
+  $source = 'none'
+  $coords = 'logical'
   if ($fg -ne [IntPtr]::Zero) {
     $tid = [PetWinApi]::GetWindowThreadProcessId($fg, [ref]$fgPid)
     if ($fgPid -gt 0) {
@@ -128,6 +132,7 @@ function Get-PetCaret {
     if ([PetWinApi]::GetWindowRect($fg, [ref]$wr)) {
       $fgRect = [ordered]@{ left = $wr.Left; top = $wr.Top; right = $wr.Right; bottom = $wr.Bottom }
     }
+    # 1. Fast native Win32 caret (classic Notepad, WordPad, WinForms, native EDIT controls)
     $gti = New-Object PetWinApi+GUITHREADINFO
     $gti.cbSize = [uint32][System.Runtime.InteropServices.Marshal]::SizeOf($gti)
     if ($tid -gt 0 -and [PetWinApi]::GetGUIThreadInfo($tid, [ref]$gti)) {
@@ -142,9 +147,62 @@ function Get-PetCaret {
           $h = $pt2.Y - $pt1.Y
           if ($h -ge 2 -and $h -le 120) {
             $hasCaret = $true
+            $source = 'caret'
+            $coords = 'logical'
             $caretRect = [ordered]@{ left = $pt1.X; top = $pt1.Y; right = $pt2.X; bottom = $pt2.Y }
           }
         }
+      }
+    }
+    # 2. Windows UI Automation fallback for modern editors & browsers (VS Code, Electron, Chrome, Firefox, Win11 Notepad)
+    if (-not $hasCaret) {
+      try {
+        $el = [System.Windows.Automation.AutomationElement]::FocusedElement
+        if ($null -ne $el -and $el.Current.IsOffscreen -eq $false) {
+          $elPid = $el.Current.ProcessId
+          if ($elPid -gt 0) { $fgPid = [uint32]$elPid }
+          $tp = $null
+          if ($el.TryGetCurrentPattern([System.Windows.Automation.TextPattern]::Pattern, [ref]$tp)) {
+            $ranges = $tp.GetSelection()
+            if ($ranges -and $ranges.Length -gt 0) {
+              $rects = $ranges[0].GetBoundingRectangles()
+              if ($rects -and $rects.Length -gt 0) {
+                $r = $rects[0]
+                if ($r.Height -ge 2 -and $r.Height -le 120 -and -not [double]::IsInfinity($r.Left) -and -not [double]::IsNaN($r.Left)) {
+                  $hasCaret = $true
+                  $source = 'uia-caret'
+                  $coords = 'physical'
+                  $caretRect = [ordered]@{
+                    left = [int][Math]::Round($r.Left)
+                    top = [int][Math]::Round($r.Top)
+                    right = [int][Math]::Round($r.Left + $r.Width)
+                    bottom = [int][Math]::Round($r.Top + $r.Height)
+                  }
+                }
+              }
+            }
+          }
+          # 3. If TextPattern has no caret rect (collapsed caret in Chromium/Electron Edit box), use the focused Edit box itself
+          if (-not $hasCaret) {
+            $ct = $el.Current.ControlType.ProgrammaticName
+            if ($ct -eq 'ControlType.Edit' -or $ct -eq 'ControlType.ComboBox') {
+              $br = $el.Current.BoundingRectangle
+              if (-not $br.IsEmpty -and $br.Height -ge 14 -and $br.Height -le 200 -and $br.Width -ge 40 -and -not [double]::IsInfinity($br.Left)) {
+                $hasCaret = $true
+                $source = 'uia-edit'
+                $coords = 'physical'
+                $caretRect = [ordered]@{
+                  left = [int][Math]::Round($br.Left)
+                  top = [int][Math]::Round($br.Top)
+                  right = [int][Math]::Round($br.Left + $br.Width)
+                  bottom = [int][Math]::Round($br.Top + $br.Height)
+                }
+              }
+            }
+          }
+        }
+      } catch {
+        # Ignore transient UIA failures
       }
     }
   }
@@ -155,7 +213,8 @@ function Get-PetCaret {
     hasCaret = $hasCaret
     caretRect = $caretRect
     fgRect = $fgRect
-    source = if ($hasCaret) { 'caret' } else { 'none' }
+    source = $source
+    coords = $coords
   }
   return ($obj | ConvertTo-Json -Compress)
 }

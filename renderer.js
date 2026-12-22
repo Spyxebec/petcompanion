@@ -130,6 +130,7 @@ function createRuntimePet(saved = {}, index = 0) {
     lastWakeSyncMs: 0,
     eatAnim: { active: false, phase: 'notice', elapsedMs: 0, chewed: false },
     retreatAnim: null,
+    retreatBias: null, // { verticalDir: -1 | 1, expiresAtMs }
     lastCaretRetreatAt: 0,
     refuseHeadShakeMs: 0,
     petHoldUntil: 0,
@@ -605,10 +606,32 @@ function pickRandomTarget(pet) {
       y: Math.round(Math.min(maxY, Math.max(minY, desiredY))),
     };
   }
-  let tx = randomBetween(minX, maxX);
-  let ty = randomBetween(minY, maxY);
+  let tyMin = minY;
+  let tyMax = maxY;
+  if (pet.retreatBias && performance.now() < pet.retreatBias.expiresAtMs) {
+    if (pet.retreatBias.verticalDir < 0) {
+      tyMax = Math.max(minY, Math.min(maxY, pet.y));
+      if (activeCaretZone && activeCaretZone.source !== 'cursor') {
+        tyMax = Math.max(minY, Math.min(tyMax, activeCaretZone.top - pet.height - 16));
+      }
+    } else if (pet.retreatBias.verticalDir > 0) {
+      tyMin = Math.min(maxY, Math.max(minY, pet.y));
+      if (activeCaretZone && activeCaretZone.source !== 'cursor') {
+        tyMin = Math.min(maxY, Math.max(tyMin, activeCaretZone.bottom + 16));
+      }
+    }
+  } else if (pet.retreatBias) {
+    pet.retreatBias = null;
+  }
 
-  for (let i = 0; i < 6; i += 1) {
+  // If the safe side has no valid range away from the active caret zone, stay put instead of looping back in.
+  if (tyMin > tyMax) {
+    return { x: Math.round(pet.x), y: Math.round(pet.y) };
+  }
+
+  for (let i = 0; i < 10; i += 1) {
+    const tx = randomBetween(minX, maxX);
+    const ty = randomBetween(tyMin, tyMax);
     const tooClose = Math.hypot(tx - pet.x, ty - pet.y) < 40;
     const hitsCaret =
       petSettings.avoidTextCaret !== false &&
@@ -616,13 +639,18 @@ function pickRandomTarget(pet) {
       activeCaretZone.source !== 'cursor' &&
       tx < activeCaretZone.right &&
       tx + pet.width > activeCaretZone.left &&
-      ty < activeCaretZone.bottom &&
-      ty + pet.height > activeCaretZone.top;
-    if (!tooClose && !hitsCaret) break;
-    tx = randomBetween(minX, maxX);
-    ty = randomBetween(minY, maxY);
+      ty < activeCaretZone.bottom + 12 &&
+      ty + pet.height > activeCaretZone.top - 12;
+    if (!tooClose && !hitsCaret) {
+      return { x: Math.round(tx), y: Math.round(ty) };
+    }
   }
-  return { x: Math.round(tx), y: Math.round(ty) };
+
+  // No non-overlapping spot found; stay right where we are instead of walking back into the typing line.
+  if (petSettings.avoidTextCaret !== false && activeCaretZone && activeCaretZone.source !== 'cursor') {
+    return { x: Math.round(pet.x), y: Math.round(pet.y) };
+  }
+  return { x: Math.round(randomBetween(minX, maxX)), y: Math.round(randomBetween(tyMin, tyMax)) };
 }
 
 function pickNearestEdgeSpot(pet) {
@@ -3717,30 +3745,46 @@ function updateSnackPhysics(dtMs) {
   }
 }
 
-function chooseCaretRetreatTarget(pet, zoneLocal, bounds, margin = 12, diagX = 48) {
+function chooseCaretRetreatTarget(pet, zoneLocal, bounds, margin = 64, diagX = 110) {
   const { minX, maxX, minY, maxY } = bounds;
   const clampX = (x) => Math.min(maxX, Math.max(minX, x));
   const clampY = (y) => Math.min(maxY, Math.max(minY, y));
 
   const petCenterX = pet.x + pet.width / 2;
+  const petCenterY = pet.y + pet.height / 2;
   const zoneCenterX = (zoneLocal.left + zoneLocal.right) / 2;
-  const clampedY = clampY(zoneLocal.top - pet.height - margin);
+  const zoneCenterY = (zoneLocal.top + zoneLocal.bottom) / 2;
+  const preferredVerticalDir = petCenterY <= zoneCenterY ? -1 : 1;
+  const upTargetClear = zoneLocal.top - pet.height - 12;
+  const upY = upTargetClear >= minY
+    ? Math.max(minY, Math.min(upTargetClear, zoneLocal.top - pet.height - margin))
+    : clampY(zoneLocal.top - pet.height - margin);
+
+  const downTargetClear = zoneLocal.bottom + 12;
+  const downY = downTargetClear <= maxY
+    ? Math.min(maxY, Math.max(downTargetClear, zoneLocal.bottom + margin))
+    : clampY(zoneLocal.bottom + margin);
 
   const candidates = [
-    { dir: 'up-left', x: clampX(pet.x - diagX), y: clampedY },
-    { dir: 'up-right', x: clampX(pet.x + diagX), y: clampedY },
-    { dir: 'up', x: clampX(pet.x), y: clampedY },
+    { dir: 'up-left', verticalDir: -1, x: clampX(pet.x - diagX), y: upY },
+    { dir: 'up-right', verticalDir: -1, x: clampX(pet.x + diagX), y: upY },
+    { dir: 'up', verticalDir: -1, x: clampX(pet.x), y: upY },
+    { dir: 'down-left', verticalDir: 1, x: clampX(pet.x - diagX), y: downY },
+    { dir: 'down-right', verticalDir: 1, x: clampX(pet.x + diagX), y: downY },
+    { dir: 'down', verticalDir: 1, x: clampX(pet.x), y: downY },
   ];
 
   let best = candidates[0];
   let bestScore = -Infinity;
   for (const c of candidates) {
-    const isClearAbove = c.y + pet.height <= zoneLocal.top;
-    const movedUpPx = Math.max(0, pet.y - c.y);
+    const isClearAbove = c.verticalDir === -1 && c.y + pet.height <= zoneLocal.top;
+    const isClearBelow = c.verticalDir === 1 && c.y >= zoneLocal.bottom;
+    const isClear = isClearAbove || isClearBelow;
     const movedX = Math.abs(c.x - pet.x);
     const dist = Math.hypot(c.x - pet.x, c.y - pet.y);
-    let score = (isClearAbove ? 1000 : -400) + movedUpPx * 3 - dist * 0.25;
-    if (c.dir !== 'up' && movedX >= 18) score += 120;
+    let score = (isClear ? 1000 : -400) - dist * 0.6;
+    if (c.verticalDir === preferredVerticalDir && isClear) score += 80;
+    if (movedX >= 18) score += 120;
     if (Math.abs(c.x + pet.width / 2 - zoneCenterX) > Math.abs(petCenterX - zoneCenterX)) {
       score += 20;
     }
@@ -3749,16 +3793,17 @@ function chooseCaretRetreatTarget(pet, zoneLocal, bounds, margin = 12, diagX = 4
       best = c;
     }
   }
-  return { x: Math.round(best.x), y: Math.round(best.y), dir: best.dir };
+  return { x: Math.round(best.x), y: Math.round(best.y), dir: best.dir, verticalDir: best.verticalDir };
 }
 
 function updatePetCaretAvoidance(pet, dtMs, nowMs) {
   if (petSettings.avoidTextCaret === false) {
     pet.retreatAnim = null;
+    pet.retreatBias = null;
     return false;
   }
 
-  // Advance active smooth glide (~400ms ease-out cubic)
+  // Advance active smooth glide (~460ms ease-out cubic)
   if (pet.retreatAnim) {
     const anim = pet.retreatAnim;
     anim.elapsedMs += dtMs;
@@ -3768,10 +3813,11 @@ function updatePetCaretAvoidance(pet, dtMs, nowMs) {
     pet.y = anim.startY + (anim.targetY - anim.startY) * eased;
     clampPetToBounds(pet);
     if (t >= 1) {
+      const biasDir = anim.verticalDir || -1;
       pet.retreatAnim = null;
-      if (pet.current === 'walk') {
-        setState(pet, 'idle');
-      }
+      pet.retreatBias = { verticalDir: biasDir, expiresAtMs: nowMs + 12000 };
+      // Rest cleanly outside the typing area instead of immediately triggering a bounce loop
+      setState(pet, 'idle');
     }
     return true;
   }
@@ -3788,13 +3834,13 @@ function updatePetCaretAvoidance(pet, dtMs, nowMs) {
     pet.y + pet.height > activeCaretZone.top;
   if (!overlaps) return false;
 
-  if (pet.lastCaretRetreatAt > 0 && nowMs - pet.lastCaretRetreatAt < 1200) {
+  if (pet.lastCaretRetreatAt > 0 && nowMs - pet.lastCaretRetreatAt < 1800) {
     return false;
   }
 
   const bounds = getBounds(pet.width, pet.height);
   const target = chooseCaretRetreatTarget(pet, activeCaretZone, bounds);
-  if (Math.hypot(target.x - pet.x, target.y - pet.y) < 4) return false;
+  if (Math.hypot(target.x - pet.x, target.y - pet.y) < 12) return false;
 
   pet.lastCaretRetreatAt = nowMs;
   pet.targetX = null;
@@ -3817,8 +3863,9 @@ function updatePetCaretAvoidance(pet, dtMs, nowMs) {
     startY: pet.y,
     targetX: target.x,
     targetY: target.y,
+    verticalDir: target.verticalDir,
     elapsedMs: 0,
-    durationMs: 400,
+    durationMs: 460,
   };
   return true;
 }
@@ -3832,6 +3879,7 @@ function updatePetStateMachine(pet, dtMs, nowMs) {
     pet.current === 'carried' || (activeDrag?.kind === 'pet' && activeDrag.petId === pet.id);
   if (isDraggingThisPet) {
     pet.retreatAnim = null;
+    pet.retreatBias = null;
     states.carried.update(pet, dtMs);
     return;
   }

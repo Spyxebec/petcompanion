@@ -438,14 +438,42 @@ test('caretAvoidance: rejects cursor/self/empty rects, anchors to valid Win32 rc
   assert.ok(zone);
   assert.equal(zone.source, 'caret');
   assert.equal(zone.left, 200);
-  assert.equal(zone.right, 522);
-  assert.equal(zone.top, 382);
-  assert.equal(zone.bottom, 436);
+  assert.equal(zone.right, 542);
+  assert.equal(zone.top, 372);
+  assert.equal(zone.bottom, 446);
 
   const local = toLocalRect(zone, { x: 100, y: 120 });
-  assert.deepEqual(local, { left: 100, top: 262, right: 422, bottom: 316, source: 'caret' });
+  assert.deepEqual(local, { left: 100, top: 252, right: 442, bottom: 326, source: 'caret' });
   assert.equal(zonesApproximatelyEqual(local, { ...local, left: local.left + 2 }), true);
   assert.equal(zonesApproximatelyEqual(local, { ...local, left: local.left + 20 }), false);
+
+  // UIA caret (modern browsers/VS Code) preserves source 'uia-caret'
+  const uiaCaretZone = buildCaretExclusionZone({
+    hasCaret: true,
+    source: 'uia-caret',
+    app: 'Code',
+    caretRect: { left: 400, top: 500, right: 402, bottom: 520 },
+    fgRect: { left: 0, top: 0, right: 1536, bottom: 864 },
+  });
+  assert.ok(uiaCaretZone);
+  assert.equal(uiaCaretZone.source, 'uia-caret');
+  assert.equal(uiaCaretZone.top, 472);
+  assert.equal(uiaCaretZone.bottom, 548);
+
+  // UIA Edit box (focused input field when collapsed caret rect is empty) uses actual box bounds
+  const uiaEditZone = buildCaretExclusionZone({
+    hasCaret: true,
+    source: 'uia-edit',
+    app: 'chrome',
+    caretRect: { left: 200, top: 600, right: 800, bottom: 650 },
+  });
+  assert.deepEqual(uiaEditZone, {
+    left: 184,
+    top: 580,
+    right: 816,
+    bottom: 670,
+    source: 'uia-edit',
+  });
 });
 
 test('caretAvoidance: retreats up-left/up-right above caret line, respects toggle and cooldown', () => {
@@ -518,7 +546,15 @@ test('caretAvoidance: retreats up-left/up-right above caret line, respects toggl
   // Pinned at right edge -> chooses up-left
   const rightEdge = chooseRetreatTarget({ x: 392, y: 230, width: 88, height: 88 }, zone, bounds);
   assert.equal(rightEdge.dir, 'up-left');
+  assert.equal(rightEdge.verticalDir, -1);
   assert.ok(rightEdge.y + 88 <= zone.top);
+
+  // Typing at the top (e.g. browser address bar) -> no room above, retreats DOWN below the bar
+  const topZone = { left: 40, top: 30, right: 480, bottom: 96, source: 'uia-edit' };
+  const topBarRetreat = chooseRetreatTarget({ x: 240, y: 40, width: 88, height: 88 }, topZone, bounds);
+  assert.equal(topBarRetreat.verticalDir, 1);
+  assert.ok(topBarRetreat.dir === 'down-left' || topBarRetreat.dir === 'down-right');
+  assert.ok(topBarRetreat.y >= topZone.bottom, 'Retreat target must exit below top address bar');
 
   // Tray toggle wiring check
   const mainSrc = fs.readFileSync(path.join(__dirname, '..', 'main.js'), 'utf8');

@@ -4404,10 +4404,28 @@ async function pollCaretOnce({ forceSend = false } = {}) {
     }
 
     const isSelf = Number(sample?.pid) === process.pid;
-    const screenZone = buildCaretExclusionZone({
-      ...sample,
-      isSelf,
-    });
+    let normalizedSample = { ...sample, isSelf };
+    if (sample?.coords === 'physical' && sample?.caretRect) {
+      const [wx, wy] = mainWindow.getPosition();
+      const disp = screen.getDisplayNearestPoint({
+        x: Math.round(wx + WINDOW_SIZE / 2),
+        y: Math.round(wy + WINDOW_SIZE / 2),
+      });
+      const sf = Number(disp?.scaleFactor) > 0 ? Number(disp.scaleFactor) : 1;
+      if (sf !== 1) {
+        normalizedSample = {
+          ...normalizedSample,
+          caretRect: {
+            left: Math.round(sample.caretRect.left / sf),
+            top: Math.round(sample.caretRect.top / sf),
+            right: Math.round(sample.caretRect.right / sf),
+            bottom: Math.round(sample.caretRect.bottom / sf),
+          },
+          coords: 'logical',
+        };
+      }
+    }
+    const screenZone = buildCaretExclusionZone(normalizedSample);
     if (!screenZone) {
       emitCaretZone(null, { forceSend });
       return;

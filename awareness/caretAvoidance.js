@@ -1,11 +1,11 @@
 // Pure caret/typing-line avoidance helpers (zero fs, Electron, timers, or logging).
 // Strictly ignores mouse-cursor coordinates; reacts ONLY to active text caret / typing-line zones.
 
-const DEFAULT_CARET_PAD_X = 220;
-const DEFAULT_CARET_PAD_Y = 18;
-const DEFAULT_RETREAT_MARGIN_PX = 12;
-const DEFAULT_RETREAT_DIAG_X = 48;
-const DEFAULT_RETREAT_DURATION_MS = 400;
+const DEFAULT_CARET_PAD_X = 240;
+const DEFAULT_CARET_PAD_Y = 28;
+const DEFAULT_RETREAT_MARGIN_PX = 64;
+const DEFAULT_RETREAT_DIAG_X = 110;
+const DEFAULT_RETREAT_DURATION_MS = 460;
 const DEFAULT_RETREAT_COOLDOWN_MS = 1200;
 const MIN_CARET_HEIGHT_PX = 2;
 const MAX_CARET_HEIGHT_PX = 120;
@@ -91,11 +91,11 @@ function isFiniteRect(rect) {
   );
 }
 
-function isValidCaretRect(rect) {
+function isValidCaretRect(rect, { maxHeight = MAX_CARET_HEIGHT_PX } = {}) {
   if (!isFiniteRect(rect)) return false;
   const w = rect.right - rect.left;
   const h = rect.bottom - rect.top;
-  if (w < 0 || h < MIN_CARET_HEIGHT_PX || h > MAX_CARET_HEIGHT_PX) return false;
+  if (w < 0 || h < MIN_CARET_HEIGHT_PX || h > maxHeight) return false;
   // Reject degenerate all-zero origin rect reported when no caret exists.
   if (rect.left === 0 && rect.top === 0 && rect.right === 0 && rect.bottom === 0) {
     return false;
@@ -130,12 +130,27 @@ function buildCaretExclusionZone(sample, { padX = DEFAULT_CARET_PAD_X, padY = DE
   if (sample.isSelf === true) return null;
   if (sample.source === 'cursor') return null;
 
+  // Focused modern Edit/ComboBox input box (from Windows UI Automation when rcCaret is absent)
+  if (
+    sample.hasCaret === true &&
+    sample.source === 'uia-edit' &&
+    isValidCaretRect(sample.caretRect, { maxHeight: 200 })
+  ) {
+    return {
+      left: Math.round(sample.caretRect.left - 16),
+      top: Math.round(sample.caretRect.top - 20),
+      right: Math.round(sample.caretRect.right + 16),
+      bottom: Math.round(sample.caretRect.bottom + 20),
+      source: 'uia-edit',
+    };
+  }
+
   let anchorRect = null;
   let source = null;
 
   if (sample.hasCaret === true && isValidCaretRect(sample.caretRect)) {
     anchorRect = sample.caretRect;
-    source = 'caret';
+    source = sample.source === 'uia-caret' ? 'uia-caret' : 'caret';
   } else if (
     sample.source === 'editor-anchor' &&
     isTextEditorApp(sample.app) &&
@@ -169,8 +184,10 @@ function buildCaretExclusionZone(sample, { padX = DEFAULT_CARET_PAD_X, padY = DE
 }
 
 /**
- * Computes an upward retreat target (preferring up-left or up-right diagonal above the
- * typing line rather than sliding sideways along the same line).
+ * Computes a retreat target that exits completely outside the typing area —
+ * preferring up-left/up-right when there is room above (e.g. bottom chat input),
+ * and down-left/down-right when typing near the top (e.g. browser address bar).
+ * Returns { x, y, dir, verticalDir } where verticalDir is -1 (up) or 1 (down).
  */
 function chooseRetreatTarget(
   petRect,
@@ -183,45 +200,49 @@ function chooseRetreatTarget(
   const clampY = (y) => Math.min(maxY, Math.max(minY, y));
 
   const petCenterX = petRect.x + petRect.width / 2;
+  const petCenterY = petRect.y + petRect.height / 2;
   const zoneCenterX = (zoneLocal.left + zoneLocal.right) / 2;
-  const desiredY = zoneLocal.top - petRect.height - margin;
-  const clampedY = clampY(desiredY);
+  const zoneCenterY = (zoneLocal.top + zoneLocal.bottom) / 2;
+  const preferredVerticalDir = petCenterY <= zoneCenterY ? -1 : 1;
+
+  const upTargetClear = zoneLocal.top - petRect.height - 12;
+  const upY = upTargetClear >= minY
+    ? Math.max(minY, Math.min(upTargetClear, zoneLocal.top - petRect.height - margin))
+    : clampY(zoneLocal.top - petRect.height - margin);
+
+  const downTargetClear = zoneLocal.bottom + 12;
+  const downY = downTargetClear <= maxY
+    ? Math.min(maxY, Math.max(downTargetClear, zoneLocal.bottom + margin))
+    : clampY(zoneLocal.bottom + margin);
 
   const candidates = [
-    {
-      dir: 'up-left',
-      x: clampX(petRect.x - diagX),
-      y: clampedY,
-    },
-    {
-      dir: 'up-right',
-      x: clampX(petRect.x + diagX),
-      y: clampedY,
-    },
-    {
-      dir: 'up',
-      x: clampX(petRect.x),
-      y: clampedY,
-    },
+    { dir: 'up-left', verticalDir: -1, x: clampX(petRect.x - diagX), y: upY },
+    { dir: 'up-right', verticalDir: -1, x: clampX(petRect.x + diagX), y: upY },
+    { dir: 'up', verticalDir: -1, x: clampX(petRect.x), y: upY },
+    { dir: 'down-left', verticalDir: 1, x: clampX(petRect.x - diagX), y: downY },
+    { dir: 'down-right', verticalDir: 1, x: clampX(petRect.x + diagX), y: downY },
+    { dir: 'down', verticalDir: 1, x: clampX(petRect.x), y: downY },
   ];
 
   let best = candidates[0];
   let bestScore = -Infinity;
 
   for (const c of candidates) {
-    const bottomEdge = c.y + petRect.height;
-    const isClearAbove = bottomEdge <= zoneLocal.top;
-    const movedUpPx = Math.max(0, petRect.y - c.y);
+    const isClearAbove = c.verticalDir === -1 && c.y + petRect.height <= zoneLocal.top;
+    const isClearBelow = c.verticalDir === 1 && c.y >= zoneLocal.bottom;
+    const isClear = isClearAbove || isClearBelow;
     const movedX = Math.abs(c.x - petRect.x);
     const dist = Math.hypot(c.x - petRect.x, c.y - petRect.y);
 
     let score = 0;
-    // Strongly reward clearing completely above the typing line.
-    score += isClearAbove ? 1000 : -400;
-    // Strongly reward actual upward displacement (never sideways-only along the same line).
-    score += movedUpPx * 3;
-    // Prefer up-left / up-right diagonals when horizontal room exists.
-    if (c.dir !== 'up' && movedX >= 18) {
+    // Strongly reward clearing completely outside the typing line/input box.
+    score += isClear ? 1000 : -400;
+    // Prefer escaping away from the side of the typing area the pet is already closer to.
+    if (c.verticalDir === preferredVerticalDir && isClear) {
+      score += 80;
+    }
+    // Prefer diagonal retreats (up-left/up-right/down-left/down-right) when horizontal room exists.
+    if (movedX >= 18) {
       score += 120;
     }
     // Mildly prefer escaping horizontally away from the center of the caret band.
@@ -229,8 +250,8 @@ function chooseRetreatTarget(
     if (Math.abs(candCenterX - zoneCenterX) > Math.abs(petCenterX - zoneCenterX)) {
       score += 20;
     }
-    // Prefer the nearest safe exit spot among equally good diagonals.
-    score -= dist * 0.25;
+    // Prefer the nearest safe exit spot among equally good options.
+    score -= dist * 0.6;
 
     if (score > bestScore) {
       bestScore = score;
@@ -242,6 +263,7 @@ function chooseRetreatTarget(
     x: Math.round(best.x),
     y: Math.round(best.y),
     dir: best.dir,
+    verticalDir: best.verticalDir,
   };
 }
 
