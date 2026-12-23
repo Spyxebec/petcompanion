@@ -678,6 +678,7 @@ function createDefaultState(now = Date.now()) {
       proactiveEnabled: true,
       awarenessEnabled: true,
       avoidTextCaret: true,
+      avoidTextCaretMode: 'typing',
       reducedMotion: false,
       llm: {
         model: LLM_CONFIG.ollamaModel,
@@ -826,6 +827,10 @@ function sanitizeState(raw, now = Date.now()) {
         typeof settings.avoidTextCaret === 'boolean'
           ? settings.avoidTextCaret
           : defaults.settings.avoidTextCaret,
+      avoidTextCaretMode:
+        settings.avoidTextCaretMode === 'off' || settings.avoidTextCaretMode === 'typing' || settings.avoidTextCaretMode === 'always'
+          ? settings.avoidTextCaretMode
+          : (settings.avoidTextCaret === false ? 'off' : 'typing'),
       reducedMotion:
         typeof settings.reducedMotion === 'boolean'
           ? settings.reducedMotion
@@ -1267,6 +1272,9 @@ function mergeStateDiff(diff) {
         : {}),
       ...(typeof s.avoidTextCaret === 'boolean'
         ? { avoidTextCaret: s.avoidTextCaret }
+        : {}),
+      ...(s.avoidTextCaretMode === 'off' || s.avoidTextCaretMode === 'typing' || s.avoidTextCaretMode === 'always'
+        ? { avoidTextCaretMode: s.avoidTextCaretMode }
         : {}),
       ...(typeof s.reducedMotion === 'boolean'
         ? { reducedMotion: s.reducedMotion }
@@ -4559,19 +4567,64 @@ function retirePetById(petId) {
   return { ok: true, retired, state: persistedState };
 }
 
+function truncateMenuLabel(text, max = 24) {
+  const clean = String(text || '').replace(/\s+/g, ' ').trim();
+  if (!clean) return '';
+  return clean.length <= max ? clean : `${clean.slice(0, Math.max(1, max - 1)).trim()}…`;
+}
+
+function getAvoidTextCaretMode() {
+  const s = persistedState?.settings;
+  if (!s || s.avoidTextCaret === false) return 'off';
+  if (s.avoidTextCaretMode === 'always' || s.avoidTextCaretMode === 'typing' || s.avoidTextCaretMode === 'off') {
+    return s.avoidTextCaretMode;
+  }
+  return 'typing';
+}
+
+function setAvoidTextCaretMode(mode) {
+  if (!persistedState) return;
+  const normalized = mode === 'always' ? 'always' : mode === 'off' ? 'off' : 'typing';
+  const enabled = normalized !== 'off';
+  persistedState.settings = {
+    ...persistedState.settings,
+    avoidTextCaret: enabled,
+    avoidTextCaretMode: normalized,
+  };
+  flushSaveSync();
+  syncCaretPolling({ immediate: enabled });
+  if (mainWindow && !mainWindow.isDestroyed()) {
+    mainWindow.webContents.send('pet:settings', persistedState.settings);
+  }
+  refreshTrayMenu();
+}
+
+function updateTrayTooltip() {
+  if (!tray) return;
+  const codingOn = persistedState?.settings?.coding?.enabled === true;
+  const label = hiddenByMeeting
+    ? 'Cybercat — quiet (meeting)'
+    : focusRuntime.active
+      ? 'Cybercat — Focus active'
+      : codingOn
+        ? 'Cybercat — Coding helper ON'
+        : 'Cybercat — Desktop Pet';
+  tray.setToolTip(truncateMenuLabel(label, 64));
+}
+
 function buildTrayMenu(contextPetId = null) {
   const isVisible = Boolean(mainWindow && !mainWindow.isDestroyed() && mainWindow.isVisible());
   const isMuted = Boolean(persistedState?.settings?.muted);
   const proactiveEnabled = persistedState?.settings?.proactiveEnabled !== false;
   const awarenessEnabled = persistedState?.settings?.awarenessEnabled !== false;
   const loginSettings = app.getLoginItemSettings();
-  const timeInfo = getTimePeriodInfo();
-  const nowLabel = getAwarenessNowLabel(currentAwareness);
+  const codingCfg = getCodingSettings();
+  const codingOn = codingCfg.enabled === true;
+  const avoidMode = getAvoidTextCaretMode();
+
   const activePet = getPetById(contextPetId) || getActivePet();
-  const dominant = getDominantTraits(activePet?.traits);
-  const personalityLabel = dominant.length > 0 ? dominant.join(' + ') : 'neutral';
+  const shortPetName = truncateMenuLabel(activePet?.name || 'Bolt', 16);
   const petsList = Array.isArray(persistedState?.pets) ? persistedState.pets : [];
-  const petsLabel = petsList.length > 0 ? petsList.map((p) => p.name).join(', ') : 'Cybercat';
 
   const orderedForRemove = contextPetId
     ? [
@@ -4586,205 +4639,170 @@ function buildTrayMenu(contextPetId = null) {
   const removeItems =
     petsList.length > 1
       ? orderedForRemove.map((pet) => ({
-          label: `Remove ${pet.name}`,
+          label: `Remove ${truncateMenuLabel(pet.name, 16)}`,
           click: async () => {
+            const safeName = truncateMenuLabel(pet.name, 16);
             const result = await dialog.showMessageBox({
               type: 'question',
-              buttons: [`Remove ${pet.name}`, 'Cancel'],
+              buttons: [`Remove ${safeName}`, 'Cancel'],
               defaultId: 1,
               cancelId: 1,
-              title: `Remove ${pet.name}`,
-              message: `Remove ${pet.name} from the desktop? Their memory will be kept in retiredPets.`,
+              title: `Remove ${safeName}`,
+              message: `Remove ${safeName} from the desktop? Their memory will be kept in retiredPets.`,
             });
             if (result.response !== 0) return;
             retirePetById(pet.id);
+            refreshTrayMenu();
           },
         }))
       : [];
 
-  const hideLabel = isVisible
-    ? petsList.length > 1
-      ? 'Hide all'
-      : 'Hide'
-    : petsList.length > 1
-      ? 'Show all'
-      : 'Show';
+  const showHideLabel = isVisible ? `Hide ${shortPetName}` : `Show ${shortPetName}`;
+  const modelLabel = truncateMenuLabel(
+    persistedState?.settings?.llm?.model || LLM_CONFIG.ollamaModel || 'ollama',
+    24,
+  );
 
   return Menu.buildFromTemplate([
     {
-      label: 'Quit',
+      label: showHideLabel,
       click: () => {
-        isQuitting = true;
-        app.quit();
-      },
-    },
-    { type: 'separator' },
-    {
-      label: `Talk to ${activePet?.name || 'Cybercat'}`,
-      click: () => {
-        showWindowFromTray({ focus: true });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:open-chat', activePet?.id);
-        }
-      },
-    },
-    ...removeItems,
-    {
-      label: `Pets: ${petsLabel}`,
-      enabled: false,
-    },
-    {
-      label: isActivePetSleeping
-        ? `Wake ${activePet?.name || 'Cybercat'} up`
-        : `Put ${activePet?.name || 'Cybercat'} to sleep`,
-      click: () => {
-        showWindowFromTray({ focus: false });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:set-sleep', {
-            petId: activePet?.id || null,
-            sleep: !isActivePetSleeping,
-          });
-        }
+        toggleWindowVisibility();
+        refreshTrayMenu();
       },
     },
     {
-      label: 'Give Cybercat a snack',
-      accelerator: 'CommandOrControl+Alt+S',
-      click: () => triggerSnackSpawn(),
-    },
-    {
-      label: 'Bring Cybercat back',
+      label: 'Bring back',
       accelerator: 'CommandOrControl+Alt+B',
       click: () => bringBoltBack(),
     },
     {
-      label: hideLabel,
-      click: () => toggleWindowVisibility(),
-    },
-    {
-      label: `Time: ${timeInfo.period}`,
-      enabled: false,
-    },
-    {
-      label: `Now: ${nowLabel}`,
-      enabled: false,
-    },
-    {
-      label: `Personality: ${personalityLabel}`,
-      enabled: false,
+      label: 'Give snack',
+      accelerator: 'CommandOrControl+Alt+S',
+      click: () => triggerSnackSpawn(),
     },
     { type: 'separator' },
     {
-      label: 'Mute sounds',
-      type: 'checkbox',
-      checked: isMuted,
-      click: (menuItem) => {
-        if (!persistedState) return;
-        persistedState.settings = { ...persistedState.settings, muted: Boolean(menuItem.checked) };
-        flushSaveSync();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:settings', persistedState.settings);
-        }
-      },
-    },
-    {
-      label: 'Volume',
-      submenu: [1, 0.75, 0.5, 0.25, 0.1].map((v) => ({
-        label: `${Math.round(v * 100)}%`,
-        type: 'radio',
-        checked: Math.abs((persistedState?.settings?.volume ?? 0.8) - v) < 0.06,
-        click: () => {
-          if (!persistedState) return;
-          persistedState.settings = { ...persistedState.settings, volume: v };
-          flushSaveSync();
-          if (mainWindow && !mainWindow.isDestroyed()) {
-            mainWindow.webContents.send('pet:settings', persistedState.settings);
-          }
+      label: 'Coding helper',
+      submenu: [
+        {
+          label: 'Enable coding helper',
+          type: 'checkbox',
+          checked: codingOn,
+          click: (menuItem) => {
+            applyCodingSettingsPatchRuntime({ enabled: Boolean(menuItem.checked) });
+            refreshTrayMenu();
+          },
         },
-      })),
-    },
-    {
-      label: 'Proactive messages',
-      type: 'checkbox',
-      checked: proactiveEnabled,
-      click: (menuItem) => {
-        if (!persistedState) return;
-        persistedState.settings = {
-          ...persistedState.settings,
-          proactiveEnabled: Boolean(menuItem.checked),
-        };
-        flushSaveSync();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:settings', persistedState.settings);
-        }
-      },
-    },
-    {
-      label: 'Reduced motion',
-      type: 'checkbox',
-      checked: Boolean(persistedState?.settings?.reducedMotion),
-      click: (menuItem) => {
-        if (!persistedState) return;
-        persistedState.settings = {
-          ...persistedState.settings,
-          reducedMotion: Boolean(menuItem.checked),
-        };
-        flushSaveSync();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:settings', persistedState.settings);
-        }
-      },
-    },
-    {
-      label: 'Avoid text cursor',
-      type: 'checkbox',
-      checked: persistedState?.settings?.avoidTextCaret !== false,
-      click: (menuItem) => {
-        if (!persistedState) return;
-        const enabled = Boolean(menuItem.checked);
-        persistedState.settings = {
-          ...persistedState.settings,
-          avoidTextCaret: enabled,
-        };
-        flushSaveSync();
-        syncCaretPolling({ immediate: enabled });
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:settings', persistedState.settings);
-        }
-      },
-    },
-    {
-      label: 'Screen awareness',
-      type: 'checkbox',
-      checked: awarenessEnabled,
-      click: async (menuItem) => {
-        if (!persistedState) return;
-        persistedState.settings = {
-          ...persistedState.settings,
-          awarenessEnabled: Boolean(menuItem.checked),
-        };
-        flushSaveSync();
-        const snapshot = await ScreenAwareness.probe(Date.now());
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:settings', persistedState.settings);
-          mainWindow.webContents.send('pet:awareness', {
-            awareness: snapshot,
-            longFocus: codingStreakTicks >= PROACTIVE_CONFIG.longFocusStreakTicks,
-          });
-        }
-      },
+        {
+          label: focusRuntime.active ? 'Stop focus' : 'Start focus',
+          enabled: Boolean(codingOn && codingCfg.focus?.enabled),
+          click: () => {
+            if (focusRuntime.active) {
+              stopFocusSession({ manual: true });
+            } else {
+              startFocusSession({}, { autoStarted: false });
+            }
+            refreshTrayMenu();
+          },
+        },
+        {
+          label: 'Open Command Pad',
+          accelerator: 'CommandOrControl+Alt+K',
+          enabled: Boolean(codingOn && codingCfg.commandPad?.enabled),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'commandPad', { query: '' });
+            }
+          },
+        },
+        {
+          label: 'Prompt review',
+          accelerator: 'CommandOrControl+Alt+P',
+          enabled: Boolean(codingOn && codingCfg.promptCoach?.enabled),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:hotkey', { action: 'promptReview', empty: true, preview: '' });
+            }
+          },
+        },
+        {
+          label: 'Explain clipboard',
+          accelerator: 'CommandOrControl+Alt+E',
+          enabled: Boolean(codingOn && codingCfg.explainClipboard?.enabled),
+          click: () => {
+            const rawText = String(clipboard.readText() || '').trim();
+            showWindowFromTray({ focus: false });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:hotkey', {
+                action: 'explain',
+                empty: !rawText,
+                preview: rawText ? rawText.replace(/\s+/g, ' ').trim().slice(0, 80) : '',
+              });
+            }
+          },
+        },
+        {
+          label: 'Duck mode',
+          accelerator: 'CommandOrControl+Alt+D',
+          enabled: Boolean(codingOn && codingCfg.rubberDuck?.enabled),
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:hotkey', { action: 'duck' });
+            }
+          },
+        },
+        {
+          label: 'Avoid text cursor',
+          submenu: [
+            {
+              label: 'Off',
+              type: 'radio',
+              checked: avoidMode === 'off',
+              click: () => setAvoidTextCaretMode('off'),
+            },
+            {
+              label: 'When typing',
+              type: 'radio',
+              checked: avoidMode === 'typing',
+              click: () => setAvoidTextCaretMode('typing'),
+            },
+            {
+              label: 'Always in editor',
+              type: 'radio',
+              checked: avoidMode === 'always',
+              click: () => setAvoidTextCaretMode('always'),
+            },
+          ],
+        },
+        { type: 'separator' },
+        {
+          label: 'Hotkey cheatsheet…',
+          accelerator: 'CommandOrControl+Alt+H',
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'cheatsheet', { toggle: false });
+            }
+          },
+        },
+        {
+          label: 'Coding settings…',
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('coding:open-panel', 'settings');
+            }
+          },
+        },
+      ],
     },
     {
       label: 'Activity awareness',
       submenu: [
-        {
-          label:
-            persistedState?.activityAwareness?.enabled === true
-              ? `Observing (${persistedState.activityAwareness.verbosity})`
-              : 'Observing: off',
-          enabled: false,
-        },
-        { type: 'separator' },
         ...['off', 'rare', 'normal', 'chatty'].map((mode) => ({
           label: mode.charAt(0).toUpperCase() + mode.slice(1),
           type: 'radio',
@@ -4799,164 +4817,248 @@ function buildTrayMenu(contextPetId = null) {
             } else {
               await applyActivitySettingsPatch({ enabled: true, verbosity: mode });
             }
+            refreshTrayMenu();
           },
         })),
         { type: 'separator' },
         {
           label: "Forget today's activity",
-          click: () => {
-            clearActivityTodayState();
-          },
+          click: () => clearActivityTodayState(),
         },
       ],
     },
     {
-      label: 'Coding helper',
+      label: 'Pet',
       submenu: [
         {
-          label: persistedState?.settings?.coding?.enabled === true
-            ? (focusRuntime.active ? 'Status: Coding helper ON (Focus active)' : 'Status: Coding helper ON')
-            : 'Status: Off (default)',
-          enabled: false,
+          label: `Talk to ${shortPetName}`,
+          click: () => {
+            showWindowFromTray({ focus: true });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pet:open-chat', activePet?.id);
+            }
+          },
+        },
+        {
+          label: isActivePetSleeping ? `Wake ${shortPetName}` : `Sleep ${shortPetName}`,
+          click: () => {
+            showWindowFromTray({ focus: false });
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pet:set-sleep', {
+                petId: activePet?.id || null,
+                sleep: !isActivePetSleeping,
+              });
+            }
+          },
         },
         { type: 'separator' },
         {
-          label: 'Coding helper settings...',
-          click: () => {
-            showWindowFromTray({ focus: true });
+          label: 'Reduce motion',
+          type: 'checkbox',
+          checked: Boolean(persistedState?.settings?.reducedMotion),
+          click: (menuItem) => {
+            if (!persistedState) return;
+            persistedState.settings = {
+              ...persistedState.settings,
+              reducedMotion: Boolean(menuItem.checked),
+            };
+            flushSaveSync();
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('coding:open-panel', 'settings');
+              mainWindow.webContents.send('pet:settings', persistedState.settings);
             }
+            refreshTrayMenu();
           },
         },
         {
-          label: focusRuntime.active ? 'Stop focus session' : 'Start focus session',
-          enabled: Boolean(
-            persistedState?.settings?.coding?.enabled === true &&
-            persistedState?.settings?.coding?.focus?.enabled === true
-          ),
-          click: () => {
-            if (focusRuntime.active) {
-              stopFocusSession({ manual: true });
-            } else {
-              startFocusSession({}, { autoStarted: false });
+          label: 'Mute sounds',
+          type: 'checkbox',
+          checked: isMuted,
+          click: (menuItem) => {
+            if (!persistedState) return;
+            persistedState.settings = { ...persistedState.settings, muted: Boolean(menuItem.checked) };
+            flushSaveSync();
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pet:settings', persistedState.settings);
             }
+            refreshTrayMenu();
           },
         },
         {
-          label: 'Daily journal...',
-          enabled: Boolean(
-            persistedState?.settings?.coding?.enabled === true &&
-            persistedState?.settings?.coding?.journal?.enabled === true
-          ),
-          click: () => {
-            showWindowFromTray({ focus: true });
+          label: 'Volume',
+          submenu: [1, 0.75, 0.5, 0.25, 0.1].map((v) => ({
+            label: `${Math.round(v * 100)}%`,
+            type: 'radio',
+            checked: Math.abs((persistedState?.settings?.volume ?? 0.8) - v) < 0.06,
+            click: () => {
+              if (!persistedState) return;
+              persistedState.settings = { ...persistedState.settings, volume: v };
+              flushSaveSync();
+              if (mainWindow && !mainWindow.isDestroyed()) {
+                mainWindow.webContents.send('pet:settings', persistedState.settings);
+              }
+              refreshTrayMenu();
+            },
+          })),
+        },
+        {
+          label: 'Proactive messages',
+          type: 'checkbox',
+          checked: proactiveEnabled,
+          click: (menuItem) => {
+            if (!persistedState) return;
+            persistedState.settings = {
+              ...persistedState.settings,
+              proactiveEnabled: Boolean(menuItem.checked),
+            };
+            flushSaveSync();
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('coding:open-panel', 'journal');
+              mainWindow.webContents.send('pet:settings', persistedState.settings);
             }
+            refreshTrayMenu();
           },
         },
         {
-          label: 'Prompt library...',
-          enabled: Boolean(
-            persistedState?.settings?.coding?.enabled === true &&
-            persistedState?.settings?.coding?.promptCoach?.enabled === true
-          ),
-          click: () => {
-            showWindowFromTray({ focus: true });
+          label: 'Screen awareness',
+          type: 'checkbox',
+          checked: awarenessEnabled,
+          click: async (menuItem) => {
+            if (!persistedState) return;
+            persistedState.settings = {
+              ...persistedState.settings,
+              awarenessEnabled: Boolean(menuItem.checked),
+            };
+            flushSaveSync();
+            const snapshot = await ScreenAwareness.probe(Date.now());
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('coding:open-panel', 'library');
+              mainWindow.webContents.send('pet:settings', persistedState.settings);
+              mainWindow.webContents.send('pet:awareness', {
+                awareness: snapshot,
+                longFocus: codingStreakTicks >= PROACTIVE_CONFIG.longFocusStreakTicks,
+              });
             }
+            refreshTrayMenu();
           },
         },
         {
-          label: 'Command pad...',
-          enabled: Boolean(
-            persistedState?.settings?.coding?.enabled === true &&
-            persistedState?.settings?.coding?.commandPad?.enabled === true
-          ),
-          click: () => {
-            showWindowFromTray({ focus: true });
+          label: 'Launch at startup',
+          type: 'checkbox',
+          checked: Boolean(loginSettings.openAtLogin),
+          click: (menuItem) => {
+            app.setLoginItemSettings({ openAtLogin: Boolean(menuItem.checked) });
+            refreshTrayMenu();
+          },
+        },
+        ...(petsList.length > 1
+          ? [
+              { type: 'separator' },
+              {
+                label: isVisible ? 'Hide all pets' : 'Show all pets',
+                click: () => {
+                  toggleWindowVisibility();
+                  refreshTrayMenu();
+                },
+              },
+              ...removeItems,
+            ]
+          : []),
+        { type: 'separator' },
+        {
+          label: 'Reset stats',
+          click: async () => {
+            const result = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
+              type: 'question',
+              buttons: ['Reset', 'Cancel'],
+              defaultId: 1,
+              cancelId: 1,
+              title: 'Reset Cybercat Stats',
+              message: 'Reset Cybercat’s energy, hunger, and mood back to defaults?',
+            });
+            if (result.response !== 0 || !persistedState) return;
+            for (const pet of persistedState.pets) {
+              pet.stats = { energy: 80, hunger: 30, mood: 70 };
+            }
+            flushSaveSync();
             if (mainWindow && !mainWindow.isDestroyed()) {
-              mainWindow.webContents.send('coding:open-panel', 'commandPad');
+              mainWindow.webContents.send('pet:state', {
+                state: persistedState,
+                elapsedMs: 0,
+                isReset: true,
+              });
             }
           },
         },
       ],
     },
     {
-      label: 'Launch at startup',
-      type: 'checkbox',
-      checked: Boolean(loginSettings.openAtLogin),
-      click: (menuItem) => {
-        app.setLoginItemSettings({ openAtLogin: Boolean(menuItem.checked) });
-      },
+      label: 'Model',
+      submenu: [
+        {
+          label: modelLabel,
+          enabled: false,
+        },
+      ],
+    },
+    { type: 'separator' },
+    {
+      label: 'Diagnostics',
+      submenu: [
+        {
+          label: 'Toggle debug overlay',
+          accelerator: 'F12',
+          click: () => {
+            if (mainWindow && !mainWindow.isDestroyed()) {
+              mainWindow.webContents.send('pet:toggle-debug-overlay');
+            }
+          },
+        },
+        {
+          label: 'Export diagnostics',
+          click: async () => {
+            if (!diagnosticsCollector) return;
+            try {
+              await diagnosticsCollector.exportDiagnostics({
+                dialog,
+                parentWindow: mainWindow,
+                state: persistedState,
+                statePath: getStateFilePath(),
+              });
+            } catch (err) {
+              console.error('[Diagnostics] Export failed:', err?.message || err);
+            }
+          },
+        },
+      ],
     },
     {
-      label: 'Reset stats',
-      click: async () => {
-        const result = await dialog.showMessageBox(mainWindow && !mainWindow.isDestroyed() ? mainWindow : undefined, {
-          type: 'question',
-          buttons: ['Reset', 'Cancel'],
-          defaultId: 1,
-          cancelId: 1,
-          title: 'Reset Cybercat Stats',
-          message: 'Reset Cybercat’s energy, hunger, and mood back to defaults?',
-        });
-        if (result.response !== 0 || !persistedState) return;
-
-        for (const pet of persistedState.pets) {
-          pet.stats = { energy: 80, hunger: 30, mood: 70 };
-        }
-        flushSaveSync();
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:state', {
-            state: persistedState,
-            elapsedMs: 0,
-            isReset: true,
-          });
-        }
-      },
-    },
-    {
-      label: 'Toggle debug overlay (F12)',
+      label: 'Quit',
       click: () => {
-        if (mainWindow && !mainWindow.isDestroyed()) {
-          mainWindow.webContents.send('pet:toggle-debug-overlay');
-        }
-      },
-    },
-    {
-      label: 'Export diagnostics',
-      click: async () => {
-        if (!diagnosticsCollector) return;
-        try {
-          await diagnosticsCollector.exportDiagnostics({
-            dialog,
-            parentWindow: mainWindow,
-            state: persistedState,
-            statePath: getStateFilePath(),
-          });
-        } catch (err) {
-          console.error('[Diagnostics] Export failed:', err?.message || err);
-        }
+        isQuitting = true;
+        app.quit();
       },
     },
   ]);
 }
 
+function refreshTrayMenu() {
+  if (!tray) return;
+  tray.setContextMenu(buildTrayMenu());
+  updateTrayTooltip();
+}
+
 function createTray() {
   if (tray) return tray;
   tray = new Tray(loadTrayIcon());
-  tray.setToolTip('Cybercat — Desktop Pet');
+  updateTrayTooltip();
+  tray.setContextMenu(buildTrayMenu());
 
   tray.on('click', () => {
     toggleWindowVisibility();
+    refreshTrayMenu();
   });
 
   tray.on('right-click', () => {
-    // Rebuild on open so Launch at startup & Hide/Show never desync
-    // Focus-backed menu.popup ensures clicking anywhere else on Windows dismisses it immediately
+    // Reuse the single Tray instance; rebuild menu contents before popping up
+    refreshTrayMenu();
     popupMenuWithDismiss(buildTrayMenu(), { fromTray: true });
   });
 
@@ -6473,6 +6575,13 @@ if (gotSingleInstanceLock) {
       triggerSnackSpawn();
     });
 
+    globalShortcut.register('CommandOrControl+Alt+H', () => {
+      showWindowFromTray({ focus: true });
+      if (mainWindow && !mainWindow.isDestroyed()) {
+        mainWindow.webContents.send('coding:open-panel', 'cheatsheet', { toggle: true });
+      }
+    });
+
     refreshCodingShortcuts();
     syncCaretPolling({ immediate: true });
   });
@@ -6485,6 +6594,10 @@ if (gotSingleInstanceLock) {
     }
     codingRegisteredShortcuts = [];
     globalShortcut.unregisterAll();
+    if (tray) {
+      tray.destroy();
+      tray = null;
+    }
   });
 
   app.on('before-quit', () => {

@@ -1509,6 +1509,84 @@
       opacity: 1;
     }
 
+    .cheatsheet-modal {
+      width: 400px;
+      max-height: 492px;
+      padding: 10px 12px;
+      gap: 6px;
+    }
+
+    .cheatsheet-modes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 4px;
+    }
+
+    .cheatsheet-pill {
+      font-size: 9.5px;
+      font-weight: 600;
+      padding: 2px 7px;
+      border-radius: 999px;
+      background: rgba(255, 240, 220, 0.06);
+      border: 1px solid rgba(255, 224, 178, 0.16);
+      color: #e8d5c4;
+    }
+
+    .cheatsheet-pill.active {
+      background: rgba(217, 161, 108, 0.24);
+      border-color: rgba(255, 207, 143, 0.55);
+      color: #fff6ea;
+    }
+
+    .cheatsheet-list {
+      gap: 4px;
+      max-height: 330px;
+    }
+
+    .cheatsheet-row {
+      display: flex;
+      align-items: flex-start;
+      gap: 8px;
+      padding: 5px 7px;
+      border-radius: 8px;
+      background: rgba(255, 240, 220, 0.04);
+      border: 1px solid rgba(255, 224, 178, 0.1);
+    }
+
+    .cheatsheet-key {
+      flex: 0 0 112px;
+      font-family: ui-monospace, Consolas, monospace;
+      font-size: 10px;
+      font-weight: 700;
+      color: #ffcf8f;
+      background: rgba(0, 0, 0, 0.26);
+      border: 1px solid rgba(255, 224, 178, 0.18);
+      border-radius: 5px;
+      padding: 2px 5px;
+      text-align: center;
+      white-space: nowrap;
+    }
+
+    .cheatsheet-info {
+      flex: 1;
+      min-width: 0;
+      display: flex;
+      flex-direction: column;
+      gap: 1px;
+    }
+
+    .cheatsheet-title {
+      font-size: 11px;
+      font-weight: 600;
+      color: #ffefd6;
+    }
+
+    .cheatsheet-desc {
+      font-size: 10px;
+      line-height: 1.3;
+      color: #d8c5b2;
+    }
+
     .coding-btn-sm {
       padding: 4px 9px;
       border-radius: 8px;
@@ -1823,6 +1901,90 @@
   </div>
 
   <div id="cmd-pad-toast" class="cmd-pad-toast" role="status" aria-live="polite"></div>
+
+  <div id="cheatsheet-modal" class="coding-panel-modal cheatsheet-modal" role="dialog" aria-label="Hotkey cheatsheet">
+    <div class="adopt-header">
+      <span>Hotkey Cheatsheet (Ctrl+Alt+H)</span>
+      <button id="cheatsheet-close" class="game-close" type="button" aria-label="Close cheatsheet">×</button>
+    </div>
+    <div id="cheatsheet-modes" class="cheatsheet-modes"></div>
+    <div class="coding-panel-body cheatsheet-list">
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+D</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Rubber Duck</span>
+          <span class="cheatsheet-desc">Talk through bugs with one short clarifying question (&lt;= 15w). Say "just tell me" to solve.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+E</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Explain Clipboard</span>
+          <span class="cheatsheet-desc">Plain-language explanation of copied code or errors (confirm before sending).</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+F</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Focus Session</span>
+          <span class="cheatsheet-desc">Starts/stops focus timer, mutes chatter, and gives one 20-20-20 break nudge.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+J</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Daily Journal</span>
+          <span class="cheatsheet-desc">Copyable standup summary from derived counts only (no titles, URLs, or prompts).</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+K</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Command Pad</span>
+          <span class="cheatsheet-desc">Fuzzy-searchable local command palette. 1–8 / Enter copies, Shift+Enter inserts, Ctrl+P pins.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+P</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Prompt Enhancer</span>
+          <span class="cheatsheet-desc">Improves vague prompts into ready-to-use prompts (never outputs code or artifacts).</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+Shift+P</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Prompt Library</span>
+          <span class="cheatsheet-desc">Search, load, or delete locally saved prompts.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+H</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Hotkey Cheatsheet</span>
+          <span class="cheatsheet-desc">Opens or closes this compact shortcut &amp; mode reference.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+S</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Give Fish Snack</span>
+          <span class="cheatsheet-desc">Spawns a draggable fish snack to feed Cybercat.</span>
+        </div>
+      </div>
+      <div class="cheatsheet-row">
+        <span class="cheatsheet-key">Ctrl+Alt+B</span>
+        <div class="cheatsheet-info">
+          <span class="cheatsheet-title">Bring Back</span>
+          <span class="cheatsheet-desc">Centers Cybercat back onto the primary display.</span>
+        </div>
+      </div>
+    </div>
+    <div class="adopt-actions" style="justify-content:space-between;align-items:center;">
+      <span class="cmd-pad-hint">Esc closes · Coding keys require Coding helper ON</span>
+      <button id="cheatsheet-done" class="coding-btn-sm" type="button">Close</button>
+    </div>
+  </div>
 
   <div id="debug-overlay" aria-live="off"></div>
 
