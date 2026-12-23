@@ -131,6 +131,8 @@ function createRuntimePet(saved = {}, index = 0) {
     eatAnim: { active: false, phase: 'notice', elapsedMs: 0, chewed: false },
     retreatAnim: null,
     retreatBias: null, // { verticalDir: -1 | 1, expiresAtMs }
+    trickAnim: null, // { kind: 'spin' | 'wave' | 'highfive', elapsedMs, durationMs }
+    trickXp: 0,
     lastCaretRetreatAt: 0,
     refuseHeadShakeMs: 0,
     petHoldUntil: 0,
@@ -412,6 +414,8 @@ const commandPadListEl = document.getElementById('cmd-pad-list');
 const commandPadMoreEl = document.getElementById('cmd-pad-more');
 const commandPadPreviewEl = document.getElementById('cmd-pad-preview');
 const commandPadFormEl = document.getElementById('cmd-pad-form');
+const cheatsheetModal = document.getElementById('cheatsheet-modal');
+const cheatsheetModesEl = document.getElementById('cheatsheet-modes');
 const commandPadTitleInput = document.getElementById('cmd-pad-title-input');
 const commandPadCommandInput = document.getElementById('cmd-pad-command-input');
 const commandPadTagsInput = document.getElementById('cmd-pad-tags-input');
@@ -441,6 +445,7 @@ let codingSettingsOpen = false;
 let journalPanelOpen = false;
 let promptLibraryOpen = false;
 let commandPadOpen = false;
+let cheatsheetOpen = false;
 let commandPadItems = [];
 let commandPadSelectedIdx = 0;
 let commandPadEditingId = null;
@@ -465,7 +470,7 @@ let activeMainRequestKind = null; // 'explain' | 'promptReview'
 let pendingPreviewContext = null;
 
 function anyCodingModalOpen() {
-  return codingSettingsOpen || journalPanelOpen || promptLibraryOpen || commandPadOpen;
+  return codingSettingsOpen || journalPanelOpen || promptLibraryOpen || commandPadOpen || cheatsheetOpen;
 }
 
 const PROACTIVE_FALLBACK_LINES = {
@@ -1202,6 +1207,7 @@ function updateMouseCapture() {
       journalPanelOpen ||
       promptLibraryOpen ||
       commandPadOpen ||
+      cheatsheetOpen ||
       previewBubbleOpen ||
       anyPetHovered() ||
       proactiveHover ||
@@ -2397,6 +2403,25 @@ async function handleChatSubmit(userText) {
     return;
   }
 
+  // Teachable one-shot tricks: /spin, /wave, /highfive, /sleep tight (no LLM call)
+  if (/^\/(spin|wave|highfive)$/i.test(trimmed)) {
+    const kind = trimmed.slice(1).toLowerCase();
+    runPetTrick(pet, kind);
+    return;
+  }
+  if (/^\/sleep\s+tight$/i.test(trimmed)) {
+    pet.trickAnim = null;
+    pet.manualSleep = true;
+    pet.goingToSleep = false;
+    pet.stats.mood = Math.min(100, Number(((pet.stats.mood || 70) + 1).toFixed(2)));
+    setState(pet, 'sleep');
+    updateStatHeader();
+    syncStateToMain(pet);
+    appendMessageElement('pet', 'Goodnight! Curling up for a cozy nap. (+5 XP)');
+    window.AudioManager?.play('blip', { gainScale: 0.45 });
+    return;
+  }
+
   // Rubber Duck mode turns (never persisted to pet.recentMessages)
   if (chatMode === 'duck') {
     const lowerDuck = trimmed.toLowerCase();
@@ -3498,6 +3523,11 @@ function syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs = 16) {
     tilt = 0.06;
   }
 
+  if (pet.trickAnim) {
+    const tk = pet.trickAnim.kind;
+    tilt = tk === 'wave' ? Math.sin((pet.trickAnim.elapsedMs / pet.trickAnim.durationMs) * Math.PI * 5) * 0.14 : tilt;
+  }
+
   let trimPulseActive = 0;
   if (!reduced && !lowStats && !inCalmFocus) {
     const banterSync =
@@ -3560,7 +3590,32 @@ function drawRobot(pet, state, context, x, y, width, height, { drawWorldOverlays
     if (!skipModelUpdate) {
       syncPetModelParams(pet, state, nowMs, wallNowMs, dtMs);
     }
-    pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.model.params.facing });
+    let trickHop = 0;
+    let trickRot = 0;
+    if (pet.trickAnim && !petSettings.reducedMotion) {
+      const t = Math.min(1, pet.trickAnim.elapsedMs / pet.trickAnim.durationMs);
+      if (pet.trickAnim.kind === 'spin') {
+        const eased = 1 - Math.pow(1 - t, 3);
+        trickRot = eased * Math.PI * 2;
+        trickHop = Math.sin(t * Math.PI) * 14;
+      } else if (pet.trickAnim.kind === 'wave') {
+        trickRot = Math.sin(t * Math.PI * 5) * 0.12;
+        trickHop = Math.abs(Math.sin(t * Math.PI * 2)) * 5;
+      } else if (pet.trickAnim.kind === 'highfive') {
+        trickHop = Math.sin(t * Math.PI) * 24;
+      }
+    }
+    if (trickRot !== 0 || trickHop !== 0) {
+      const pivotY = anchorY - height * 0.5;
+      context.save();
+      context.translate(cx, pivotY - trickHop);
+      context.rotate(trickRot);
+      context.translate(-cx, -pivotY);
+      pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.model.params.facing });
+      context.restore();
+    } else {
+      pet.model.draw(context, { x: cx, y: anchorY, scale, facing: pet.model.params.facing });
+    }
 
     if (drawWorldOverlays) {
       drawSleepParticles(pet, context, dynColors.sleepZ);
@@ -3930,7 +3985,43 @@ function updatePetStateMachine(pet, dtMs, nowMs) {
   updateHungerThought(pet, dtMs);
 }
 
+function runPetTrick(pet, kind) {
+  if (!pet) return;
+  const durations = { spin: 650, wave: 850, highfive: 520 };
+  const replies = {
+    spin: 'Wheee! Did you see that spin?',
+    wave: 'Hey there! *waves paw*',
+    highfive: 'High five! Nailed it!',
+  };
+  const durationMs = durations[kind] || 600;
+  pet.trickAnim = petSettings.reducedMotion ? null : { kind, elapsedMs: 0, durationMs };
+  pet.trickXp = (pet.trickXp || 0) + 5;
+  pet.squashT = 0.001;
+  pet.stats.mood = Math.min(100, Number(((pet.stats.mood || 70) + 1).toFixed(2)));
+  if (pet.model) {
+    pet.model.setTargets({
+      eyeShape: kind === 'highfive' ? 'heart' : 'squint',
+      earPerk: kind === 'highfive' ? 1.0 : 0.75,
+      blush: kind === 'highfive' ? 0.85 : 0.6,
+      trimFlash: 0.85,
+    });
+  }
+  updateStatHeader();
+  syncStateToMain(pet);
+  window.AudioManager?.play(kind === 'highfive' ? 'reply' : 'blip', { gainScale: 0.7 });
+  appendMessageElement('pet', `${replies[kind] || 'Ta-da!'} (+5 XP · total ${pet.trickXp} XP)`);
+}
+
 function updatePetVisualDynamics(pet, dtMs) {
+  if (pet.trickAnim) {
+    pet.trickAnim.elapsedMs += dtMs;
+    if (pet.trickAnim.elapsedMs >= pet.trickAnim.durationMs) {
+      pet.trickAnim = null;
+      if (pet.model) {
+        pet.model.setTargets({ trimFlash: 0 });
+      }
+    }
+  }
   const targetHue = getTargetEyeHue(pet.traits, pet.baseHue);
   const deltaHue = ((targetHue - pet.currentEyeHue + 540) % 360) - 180;
   const maxHueStep = 25 * (dtMs / 1000); // frame-rate independent hue drift
@@ -4172,7 +4263,8 @@ function isAnyPetAnimating(nowMs = performance.now()) {
       p.zParticles.length > 0 ||
       p.squashT > 0 ||
       p.refuseHeadShakeMs > 0 ||
-      p.retreatAnim !== null
+      p.retreatAnim !== null ||
+      p.trickAnim !== null
     ) {
       return true;
     }
@@ -5008,6 +5100,10 @@ document.addEventListener('mousedown', (event) => {
     if (!journalPanelModal?.contains(event.target)) closeJournalPanel();
     return;
   }
+  if (cheatsheetOpen) {
+    if (!cheatsheetModal?.contains(event.target)) closeCheatsheetModal();
+    return;
+  }
   if (commandPadOpen) {
     if (!commandPadModal?.contains(event.target)) closeCommandPadModal();
     return;
@@ -5193,6 +5289,11 @@ window.addEventListener('keydown', (event) => {
   if (event.key === 'Escape' && previewBubbleOpen) {
     event.preventDefault();
     cancelCodingPreviewUi();
+    return;
+  }
+  if (event.key === 'Escape' && cheatsheetOpen) {
+    event.preventDefault();
+    closeCheatsheetModal();
     return;
   }
   if (event.key === 'Escape' && commandPadOpen) {
@@ -7121,11 +7222,72 @@ window.petAPI?.onCodingSettings?.((payload) => {
   }
 });
 
+function renderCheatsheetModes() {
+  if (!cheatsheetModesEl) return;
+  const chatLabels = {
+    chat: 'Mode: Normal chat',
+    duck: 'Mode: Duck',
+    explain: 'Mode: Explain',
+    promptReview: 'Mode: Prompt enhancer',
+  };
+  const pills = [
+    { text: chatLabels[chatMode] || 'Mode: Normal chat', active: chatMode !== 'chat' },
+    { text: focusUiState?.active ? 'Focus: ON' : 'Focus: off', active: Boolean(focusUiState?.active) },
+    { text: codingSettingsCache?.enabled ? 'Coding helper: ON' : 'Coding helper: off', active: Boolean(codingSettingsCache?.enabled) },
+    { text: petSettings.avoidTextCaret !== false ? 'Avoid caret: ON' : 'Avoid caret: off', active: petSettings.avoidTextCaret !== false },
+  ];
+  cheatsheetModesEl.replaceChildren(
+    ...pills.map((p) => {
+      const el = document.createElement('span');
+      el.className = `cheatsheet-pill${p.active ? ' active' : ''}`;
+      el.textContent = p.text;
+      return el;
+    }),
+  );
+}
+
+async function openCheatsheetModal() {
+  if (!cheatsheetModal) return;
+  closeCodingSettingsModal();
+  closeJournalPanel();
+  closePromptLibraryModal();
+  closeCommandPadModal();
+  try {
+    const data = await window.petAPI?.getCodingSettings?.();
+    if (data?.ok && data.coding) {
+      codingSettingsCache = data.coding;
+    }
+  } catch {
+    // Keep cached settings if IPC fails
+  }
+  renderCheatsheetModes();
+  cheatsheetOpen = true;
+  cheatsheetModal.classList.add('open');
+  updateMouseCapture();
+}
+
+function closeCheatsheetModal() {
+  if (!cheatsheetOpen) return;
+  cheatsheetOpen = false;
+  cheatsheetModal?.classList.remove('open');
+  updateMouseCapture();
+}
+
+document.getElementById('cheatsheet-close')?.addEventListener('click', closeCheatsheetModal);
+document.getElementById('cheatsheet-done')?.addEventListener('click', closeCheatsheetModal);
+
 window.petAPI?.onCodingPanel?.((panel, data) => {
   if (panel === 'settings') openCodingSettingsModal();
   else if (panel === 'journal') openJournalPanel();
   else if (panel === 'library') openPromptLibraryModal();
   else if (panel === 'commandPad') openCommandPadModal(data?.query || '');
+  else if (panel === 'cheatsheet') {
+    if (data?.toggle && cheatsheetOpen) {
+      closeCheatsheetModal();
+    } else {
+      openCheatsheetModal();
+    }
+  }
 });
 
 window.petAPI?.onCodingHotkey?.(async (payload) => {
@@ -7143,7 +7305,11 @@ window.petAPI?.onCodingHotkey?.(async (payload) => {
     return;
   }
   if (payload.action === 'commandPad') {
-    if (commandPadOpen) {
+    if (cheatsheetOpen) {
+    if (!cheatsheetModal?.contains(event.target)) closeCheatsheetModal();
+    return;
+  }
+  if (commandPadOpen) {
       closeCommandPadModal();
     } else {
       await openCommandPadModal('');
